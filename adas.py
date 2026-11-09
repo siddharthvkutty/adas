@@ -46,6 +46,7 @@ MAX_PARSE_RETRIES = int(os.getenv("MAX_PARSE_RETRIES", 3))  # Forge re-asks the 
 # Ollama defaults to a 4096-token window; reasoning models overflow it, Ollama then discards the prompt and the call rambles
 NUM_CTX = int(os.getenv("NUM_CTX", 12288))
 NUM_PREDICT = int(os.getenv("NUM_PREDICT", 8192))  # hard cap on generated tokens so a runaway reply ends
+MAX_SPEC_FILES = int(os.getenv("MAX_SPEC_FILES", 5))  # file budget the Architect is told to stay within
 TASK_TIMEOUT = int(os.getenv("TASK_TIMEOUT", 3600))  # seconds Nexus waits for a verdict before giving up
 
 
@@ -143,10 +144,16 @@ def report_failure(task_id, stage, err, attempt=0, workspace_dir=""):
         print(f"[{stage.upper()}] Could not notify Nexus: {e}")
 
 
+class Cancelled(Exception):
+    """The task was cancelled (or deleted, or timed out) in Nexus; the stage stops quietly."""
+
+
 def run_stage(task_id, stage, fn, attempt=0, workspace_dir=""):
     def worker():
         try:
             fn()
+        except Cancelled:
+            print(f"[{stage.upper()}] Task {task_id} was cancelled; stopping.")
         except Exception as e:
             traceback.print_exc()
             report_failure(task_id, stage, e, attempt, workspace_dir)
@@ -162,12 +169,25 @@ def forward(task_id, stage, port, data):
     )
 
 
-def emit(task_id, stage, kind, **data):
-    """Tell Nexus what a node is doing so the dashboard can show it. Never raises: telemetry must not break a build."""
+def _tell_nexus(data):
+    """POST a status message to Nexus; True if Nexus says the task is no longer active. Failures to reach Nexus
+    are ignored (telemetry must not break a build), so an unreachable Nexus never cancels anything."""
     try:
-        post_json(PORTS["nexus"], {"action": "event", "task_id": task_id, "stage": stage, "kind": kind, "data": data}, timeout=5)
+        return bool(post_json(PORTS["nexus"], data, timeout=5).get("cancelled"))
     except Exception:
-        pass
+        return False
+
+
+def emit(task_id, stage, kind, **data):
+    """Tell Nexus what a node is doing, for the dashboard. Also the cancel checkpoint: raises Cancelled if the user
+    cancelled the task, so every emit() between steps stops a cancelled build before its next expensive step."""
+    if _tell_nexus({"action": "event", "task_id": task_id, "stage": stage, "kind": kind, "data": data}):
+        raise Cancelled()
+
+
+def progress(task_id, stage, tail, tokens):
+    """Stream the model's partial output to the dashboard. True if the task was cancelled."""
+    return _tell_nexus({"action": "progress", "task_id": task_id, "stage": stage, "tail": tail, "tokens": tokens})
 
 
 # --- Path safety ---
@@ -187,13 +207,13 @@ def workspace_for(task_id):
 
 
 def sanitize_files(files, workspace_dir):
-    """Validate a model-produced file map: {relative path: text}. Returns it with normalised paths."""
+    """Validate a model-produced file map: {relative path: text, or None for a deletion}. Returns it with normalised paths."""
     if not isinstance(files, dict) or not files:
         raise ValueError("expected a non-empty mapping of file paths to file contents")
     clean = {}
     for rel, content in files.items():
         target = safe_join(workspace_dir, rel)
-        if not isinstance(content, str):
+        if content is not None and not isinstance(content, str):
             raise ValueError(f"contents of {rel!r} must be a string, got {type(content).__name__}")
         clean[target.relative_to(Path(workspace_dir).resolve()).as_posix()] = content
     return clean
@@ -210,16 +230,32 @@ def get_installed_models():
         return []
 
 
+_resolved = {}  # preferred name -> (time, installed name); avoids asking Ollama for its model list on every query
+
+
 def resolve_model(preferred):
+    """The installed model to use for `preferred`: exact name, `name:latest` for an untagged name, else the first
+    installed model so nodes still run before every model is pulled. Returns `preferred` itself if Ollama is unreachable."""
+    hit = _resolved.get(preferred)
+    if hit and time.time() - hit[0] < 30:
+        return hit[1]
     available = get_installed_models()
     if not available:
-        return preferred
-    # exact or prefix match
-    for m in available:
-        if m == preferred or m.startswith(preferred + ":") or preferred.startswith(m.split(":")[0]):
-            return m
-    # ponytail: fallback to first installed model so nodes run even before all models are pulled
-    return available[0]
+        return preferred  # not cached: Ollama may just be starting
+    chosen = next((m for m in available if m == preferred), None)
+    if not chosen and ":" not in preferred:
+        chosen = next((m for m in available if m == preferred + ":latest" or m.startswith(preferred + ":")), None)
+    if not chosen:
+        chosen = available[0]
+        print(f"[ADAS] Model '{preferred}' is not installed; using '{chosen}' instead.")
+    _resolved[preferred] = (time.time(), chosen)
+    return chosen
+
+
+def model_info(preferred):
+    """For events: the model that will really run, plus the configured one when it is a fallback."""
+    used = resolve_model(preferred)
+    return {"model": used, **({"wanted": preferred} if used != preferred else {})}
 
 
 def strip_think(text):
@@ -243,7 +279,12 @@ def check_response(res):
         raise RuntimeError(f"reply was cut off at the {NUM_PREDICT}-token cap. Raise NUM_PREDICT.")
 
 
-def query_ollama(model, system_prompt, user_prompt):
+PROGRESS_EVERY = 1.0  # seconds between live-output updates to the dashboard
+
+
+def query_ollama(model, system_prompt, user_prompt, task_id=None, stage=None):
+    """Ask the model and return its answer. With a task_id, the reply is streamed so the dashboard can show it live,
+    and the stream is dropped (which makes Ollama stop generating) if the task gets cancelled."""
     active_model = resolve_model(model)
     payload = {
         "model": active_model,
@@ -251,7 +292,7 @@ def query_ollama(model, system_prompt, user_prompt):
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
-        "stream": False,
+        "stream": True,
         # ponytail: evict model immediately after use; pipeline is sequential so only one model needs RAM at a time
         "keep_alive": 0,
         "options": {"num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
@@ -261,34 +302,48 @@ def query_ollama(model, system_prompt, user_prompt):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        res = json.loads(resp.read().decode("utf-8"))
-        check_response(res)
-        answer = strip_think(res["message"]["content"])
-        if not answer:
-            raise RuntimeError(
-                f"{active_model} returned no answer (used its {NUM_PREDICT}-token budget while reasoning?). "
-                "Raise NUM_PREDICT or NUM_CTX."
-            )
-        return answer
+    parts, final, tokens, last = [], {}, 0, 0.0
+    with urllib.request.urlopen(req, timeout=600) as resp:  # timeout is per read, so a long generation is fine
+        for line in resp:
+            chunk = json.loads(line)
+            if "error" in chunk:
+                raise RuntimeError(f"Ollama: {chunk['error']}")
+            parts.append(chunk.get("message", {}).get("content", ""))
+            tokens += 1  # Ollama streams roughly one token per chunk
+            if chunk.get("done"):
+                final = chunk
+            if task_id and time.time() - last >= PROGRESS_EVERY:
+                last = time.time()
+                if progress(task_id, stage, "".join(parts)[-4000:], tokens):
+                    raise Cancelled()  # leaving the with-block closes the connection, so Ollama stops
+    text = "".join(parts)
+    check_response(final)
+    answer = strip_think(text)
+    if not answer:
+        raise RuntimeError(
+            f"{active_model} returned no answer (used its {NUM_PREDICT}-token budget while reasoning?). "
+            "Raise NUM_PREDICT or NUM_CTX."
+        )
+    return answer
 
 
 # --- Helpers ---
-FILE_MARKER = re.compile(r"^=== FILE: (.+?) ===[ \t]*$", re.MULTILINE)
+FILE_MARKER = re.compile(r"^=== (FILE|DELETE): (.+?) ===[ \t]*$", re.MULTILINE)
 
 
 def parse_files(raw_text):
-    """Parse '=== FILE: path ===' blocks into {path: contents}. Raw code needs no JSON escaping, which small models get wrong."""
+    """Parse '=== FILE: path ===' blocks into {path: contents}; '=== DELETE: path ===' maps the path to None.
+    Raw code needs no JSON escaping, which small models get wrong."""
     lines = raw_text.strip().splitlines()
     if lines and lines[0].startswith("```") and lines[-1].strip() == "```":  # whole reply wrapped in one fence
         lines = lines[1:-1]
-    parts = FILE_MARKER.split("\n".join(lines))  # [preamble, path, body, path, body, ...]
+    parts = FILE_MARKER.split("\n".join(lines))  # [preamble, kind, path, body, kind, path, body, ...]
     files = {}
-    for path, body in zip(parts[1::2], parts[2::2]):
+    for kind, path, body in zip(parts[1::3], parts[2::3], parts[3::3]):
         body = body.strip("\n").splitlines()
         if len(body) >= 2 and body[0].startswith("```") and body[-1].strip() == "```":  # fence around one file
             body = body[1:-1]
-        files[path.strip()] = "\n".join(body) + "\n"
+        files[path.strip()] = "\n".join(body) + "\n" if kind == "FILE" else None
     if not files:
         raise ValueError(f"no '=== FILE: <path> ===' blocks found in model output:\n{raw_text[:300]}...")
     return files
@@ -299,6 +354,21 @@ def render_files(files):
 
 
 # --- Node Implementations ---
+
+# Runs one test module with the given import roots first on sys.path (argv: module, root, root, ...)
+TEST_RUNNER = "import sys, unittest; sys.path[:0] = sys.argv[2:]; unittest.main(module=sys.argv[1], argv=['unittest'])"
+
+
+def import_roots(test_file, workspace_dir):
+    """The test's folder and every parent up to the task folder. Generated projects nest code and tests
+    (app/src/test_x.py doing `from src.x import y` or `from app.src.x import y`), so any of these can be the import root."""
+    roots, d = [], test_file.parent
+    while True:
+        roots.append(str(d))
+        if d == workspace_dir or d == d.parent:
+            return roots
+        d = d.parent
+
 
 ACTIVE = ("QUEUED", "RUNNING")
 UI_FILE = Path(__file__).with_name("ui") / "index.html"
@@ -312,6 +382,7 @@ class TaskStore:
     def __init__(self):
         self.lock = threading.RLock()
         self.tasks = {}
+        self.live = {}  # task_id -> the model's latest partial output; memory only, it is meaningless after a restart
         for f in sorted(WORKSPACE_BASE.glob("task_*.json")):
             try:
                 t = json.loads(f.read_text(encoding="utf-8"))
@@ -329,7 +400,7 @@ class TaskStore:
         tmp.write_text(json.dumps(t), encoding="utf-8")
         tmp.replace(path)  # atomic, so a crash never leaves a half-written history file
 
-    def create(self, prompt):
+    def create(self, prompt, spec=""):
         with self.lock:
             tid = f"task_{int(time.time() * 1000)}"
             while tid in self.tasks:
@@ -337,7 +408,7 @@ class TaskStore:
                 tid = f"task_{int(time.time() * 1000)}"
             t = {
                 "id": tid, "prompt": prompt, "created": time.time(), "status": "QUEUED", "stage": "", "attempt": 0,
-                "max_attempts": MAX_RETRIES, "workspace_dir": "", "report": "", "events": [],
+                "max_attempts": MAX_RETRIES, "workspace_dir": "", "report": "", "events": [], "spec": spec,
             }
             self.tasks[tid] = t
             self._save(t)
@@ -351,10 +422,13 @@ class TaskStore:
                 self._save(t)
 
     def event(self, tid, stage, kind, data):
+        """Record a node's milestone. Returns True when the sender should stop: the task is unknown, deleted,
+        cancelled or otherwise finished (a finished task is frozen, so late events from orphaned nodes are dropped)."""
         with self.lock:
             t = self.tasks.get(tid)
-            if not t:
-                return  # unknown or deleted task
+            if not t or t["status"] not in ACTIVE:
+                return True
+            self.live.pop(tid, None)
             t["events"].append({"t": time.time(), **data, "stage": stage, "kind": kind})
             t["stage"] = stage
             if isinstance(data.get("attempt"), int):
@@ -362,12 +436,28 @@ class TaskStore:
             if data.get("workspace_dir"):
                 t["workspace_dir"] = data["workspace_dir"]
             self._save(t)
+            return False
+
+    def progress(self, tid, stage, tail, tokens):
+        """Latest partial model output for the live panel. Returns True when the sender should stop."""
+        with self.lock:
+            t = self.tasks.get(tid)
+            if not t or t["status"] not in ACTIVE:
+                return True
+            self.live[tid] = {"stage": stage, "tail": str(tail)[-4000:], "tokens": tokens, "t": time.time()}
+            return False
+
+    def spec_of(self, tid):
+        with self.lock:
+            t = self.tasks.get(tid)
+            return next((e["spec"] for e in (t["events"] if t else []) if e["stage"] == "architect" and e["kind"] == "spec"), "")
 
     def finish(self, tid, status, report="", attempt=None, workspace_dir=""):
         with self.lock:
             t = self.tasks.get(tid)
             if not t or t["status"] not in ACTIVE:
-                return  # unknown, or already ended (for example a late verdict after a timeout)
+                return False  # unknown, or already ended (for example a late verdict after a timeout)
+            self.live.pop(tid, None)
             t.update(status=status, report=report, ended=time.time())
             if attempt:
                 t["attempt"] = attempt
@@ -375,6 +465,7 @@ class TaskStore:
                 t["workspace_dir"] = workspace_dir
             t["events"].append({"t": time.time(), "stage": "nexus", "kind": "complete", "status": status})
             self._save(t)
+            return True
 
     def delete(self, tid):
         """Forget a task. The generated files stay on disk. A running task cannot be deleted."""
@@ -383,6 +474,7 @@ class TaskStore:
             if not t or t["status"] == "RUNNING":
                 return False
             del self.tasks[tid]
+            self.live.pop(tid, None)
             (WORKSPACE_BASE / f"{tid}.json").unlink(missing_ok=True)
             return True
 
@@ -395,7 +487,7 @@ class TaskStore:
         """A task with only the events from index `after`, so the dashboard polls incrementally."""
         with self.lock:
             t = self.tasks.get(tid)
-            return t and {**t, "events": t["events"][after:], "total": len(t["events"])}
+            return t and {**t, "events": t["events"][after:], "total": len(t["events"]), "live": self.live.get(tid)}
 
     def wait(self, tid, timeout=None):
         """Block until the task ends (or is deleted). False if the timeout hit first."""
@@ -425,14 +517,23 @@ def make_nexus_handlers(store, submit):
     def post(data):
         action = data.get("action")
         if action == "event":
-            store.event(data["task_id"], data["stage"], data["kind"], data.get("data") or {})
+            return {"status": "received", "cancelled": store.event(data["task_id"], data["stage"], data["kind"], data.get("data") or {})}
+        elif action == "progress":
+            return {"cancelled": store.progress(data["task_id"], data["stage"], data.get("tail", ""), data.get("tokens", 0))}
+        elif action == "cancel":
+            return {"cancelled": store.finish(str(data.get("task_id")), "CANCELLED", "Cancelled from the dashboard.")}
         elif action == "complete":
             store.finish(data["task_id"], data["status"], data.get("report", ""), data.get("attempt"), data.get("workspace_dir", ""))
         elif action == "submit":
             prompt = str(data.get("prompt", "")).strip()
             if not 0 < len(prompt) <= MAX_PROMPT:
                 raise ValueError(f"describe the project in 1 to {MAX_PROMPT} characters")
-            return {"task_id": submit(prompt)}
+            spec = ""
+            if data.get("from_task"):  # rebuild from an earlier build's specification, skipping the Architect
+                spec = store.spec_of(str(data["from_task"]))
+                if not spec:
+                    raise ValueError("that build has no specification to reuse")
+            return {"task_id": submit(prompt, spec)}
         elif action == "delete":
             return {"deleted": store.delete(str(data.get("task_id")))}
         else:
@@ -464,27 +565,31 @@ def make_nexus_handlers(store, submit):
     return post, get
 
 
-def run_nexus():
-    """Terminal 1: Nexus Node. Serves the web dashboard, keeps task history and runs queued tasks one at a time."""
-    store = TaskStore()
+def start_nexus(store):
+    """Start the Nexus server and the worker that runs queued tasks one at a time. Returns (server, submit)."""
     jobs = queue.Queue()
 
-    def submit(prompt):
-        tid = store.create(prompt)["id"]
+    def submit(prompt, spec=""):
+        tid = store.create(prompt, spec)["id"]
         jobs.put(tid)
         return tid
 
     def run_job(tid):
         t = store.get(tid, after=10**9)
         if not t or t["status"] != "QUEUED":
-            return  # deleted while waiting
+            return  # cancelled or deleted while waiting
         store.start(tid)
-        print(f"[NEXUS] Dispatched {tid} to Architect (port {PORTS['architect']})...")
+        if t.get("spec"):  # rebuilt from an earlier specification: go straight to Forge
+            store.event(tid, "architect", "spec", {"spec": t["spec"], "reused": True})
+            stage, payload = "forge", {"task_id": tid, "prompt": t["prompt"], "spec": t["spec"], "attempt": 1}
+        else:
+            stage, payload = "architect", {"task_id": tid, "prompt": t["prompt"]}
+        print(f"[NEXUS] Dispatched {tid} to {stage.capitalize()} (port {PORTS[stage]})...")
         try:
-            # Architect acks immediately and keeps working in the background
-            post_json(PORTS["architect"], {"task_id": tid, "prompt": t["prompt"]}, timeout=30)
+            # the node acks immediately and keeps working in the background
+            post_json(PORTS[stage], payload, timeout=30)
         except Exception as e:
-            store.finish(tid, "ERROR_ARCHITECT", f"Could not reach Architect: {e}")
+            store.finish(tid, f"ERROR_{stage.upper()}", f"Could not reach {stage.capitalize()}: {e}")
         else:
             print("[NEXUS] Pipeline running across nodes. Waiting for Sentry completion...")
             if not store.wait(tid, TASK_TIMEOUT):
@@ -508,6 +613,13 @@ def run_nexus():
     server = NodeServer(PORTS["nexus"], post, get)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=worker, daemon=True).start()
+    return server, submit
+
+
+def run_nexus():
+    """Terminal 1: Nexus Node. Serves the web dashboard, keeps task history and runs queued tasks one at a time."""
+    store = TaskStore()
+    server, submit = start_nexus(store)
 
     print("=" * 60)
     print(f"  [ADAS NEXUS] Dashboard: http://127.0.0.1:{PORTS['nexus']}")
@@ -544,18 +656,23 @@ def run_architect():
     def design(task_id, user_prompt):
         print(f"\n[ARCHITECT] Processing task {task_id}...")
         print(f"[ARCHITECT] Input: {user_prompt}")
-        emit(task_id, "architect", "start", model=model)
+        emit(task_id, "architect", "start", **model_info(model))
 
         system_prompt = (
             "You are the Architect node in the Autonomous Distributed Agentic Scaffolding (ADAS) system. "
-            "Your job is to transform high-level user project goals into an exhaustive, unambiguous technical blueprint. "
+            "Your job is to turn a project goal into a short, unambiguous blueprint for a small local coding model.\n"
+            "Design the SMALLEST solution that satisfies the request:\n"
+            f"- At most {MAX_SPEC_FILES} files in total, all in ONE flat folder: no packages, no src/ directories. "
+            "Tests go in test_*.py files beside the code and import modules by plain name, for example `from calculator import add`.\n"
+            "- Python standard library only, and nothing the request does not ask for (no logging, config files, "
+            "CLI frameworks or extra layers).\n"
+            "- Keep the whole blueprint under 300 words.\n"
             "Specify:\n"
-            "1. Architecture overview\n"
-            "2. Required files with exact relative paths\n"
-            "3. Detailed component responsibilities and interfaces\n"
-            "4. Explicit acceptance criteria and unit tests needed for QA."
+            "1. The files, with exact names\n"
+            "2. Each file's responsibility and its public functions or classes\n"
+            "3. The acceptance criteria, and the unittest cases that check them."
         )
-        spec = query_ollama(model, system_prompt, f"User Request: {user_prompt}")
+        spec = query_ollama(model, system_prompt, f"User Request: {user_prompt}", task_id, "architect")
         print(f"[ARCHITECT] Specification complete ({len(spec.split())} words). Forwarding to Forge...")
 
         emit(task_id, "architect", "spec", spec=spec)
@@ -581,8 +698,8 @@ def run_forge():
     print("=" * 60)
 
     system_prompt = (
-        "You are the Forge node in ADAS. Generate the complete source code for the project, including unittest tests "
-        "in files named test_*.py. Output ONLY file blocks. Each block is a line '=== FILE: relative/path ===' "
+        "You are the Forge node in ADAS. Implement the specification exactly: the files it lists, in a flat layout, "
+        "using only the Python standard library, plus unittest tests in files named test_*.py. Output ONLY file blocks. Each block is a line '=== FILE: relative/path ===' "
         "followed by that file's full raw contents: no JSON, no escaping, no markdown fences, no commentary.\n"
         "Example:\n"
         "=== FILE: main.py ===\n"
@@ -596,7 +713,7 @@ def run_forge():
         shipping garbage downstream. Raises ValueError once MAX_PARSE_RETRIES is exhausted."""
         msg = user_msg
         for n in range(1, MAX_PARSE_RETRIES + 1):
-            raw_output = query_ollama(model, system_prompt, msg)
+            raw_output = query_ollama(model, system_prompt, msg, task_id, "forge")
             try:
                 return sanitize_files(parse_files(raw_output), workspace_dir)
             except ValueError as e:
@@ -623,20 +740,28 @@ def run_forge():
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
         print(f"\n[FORGE] Build order for {task_id} (Attempt {attempt})...")
-        emit(task_id, "forge", "start", attempt=attempt, model=model)
+        emit(task_id, "forge", "start", attempt=attempt, **model_info(model))
 
         if attempt == 1:
             user_msg = f"Specification:\n{spec}\n\nGenerate all project files."
+            prev_files = {}
         else:
+            prev_files = sanitize_files(prev_files, workspace_dir) if prev_files else {}
             print(f"[FORGE] Applying Sentry feedback (Attempt {attempt}):\n{feedback}")
             user_msg = (
                 f"Specification:\n{spec}\n\n"
                 f"Previous Files:\n{render_files(prev_files)}\n\n"
                 f"Sentry QA Failure Feedback & Errors:\n{feedback}\n\n"
-                "Fix all issues and provide the updated complete file set in the same === FILE: path === format."
+                "Fix the issues. Reply with ONLY the files you change, each as a full === FILE: path === block. "
+                "Files you do not mention are kept exactly as they are. To delete a file, write a line "
+                "'=== DELETE: path ===' with nothing after it."
             )
 
-        files = generate_files(task_id, user_msg, workspace_dir, attempt)
+        patch = generate_files(task_id, user_msg, workspace_dir, attempt)
+        files = {p: c for p, c in {**prev_files, **patch}.items() if c is not None}  # a None in the patch deletes the file
+        if not files:
+            raise ValueError("the reply left the project with no files")
+        changed = [p for p in files if prev_files.get(p) != files[p]] if prev_files else []
 
         # each attempt is a full file set: drop leftovers (stale tests, __pycache__) so Sentry only judges this attempt
         for old in workspace_dir.iterdir():
@@ -649,7 +774,7 @@ def run_forge():
             target_path.write_text(content, encoding="utf-8")
             print(f"  [FORGE] Wrote {rel_path} ({len(content)} bytes)")
 
-        emit(task_id, "forge", "files", attempt=attempt, files=files, workspace_dir=str(workspace_dir))
+        emit(task_id, "forge", "files", attempt=attempt, files=files, changed=changed, workspace_dir=str(workspace_dir))
         print(f"[FORGE] Forwarding build to Sentry (port {PORTS['sentry']})...")
         forward(
             task_id, "forge", PORTS["sentry"],
@@ -692,7 +817,7 @@ def run_sentry():
         files = data.get("files", {})
 
         print(f"\n[SENTRY] Inspecting build {task_id} (Attempt {attempt})...")
-        emit(task_id, "sentry", "start", attempt=attempt, model=model)
+        emit(task_id, "sentry", "start", attempt=attempt, **model_info(model))
         checks = []  # [{name, ok, detail}] shown in the dashboard
 
         # Phase 1: Deterministic Syntax & Test checks
@@ -725,7 +850,7 @@ def run_sentry():
                 # ponytail: scrubbed env (no API keys / PYTHON* vars), no stdin, HOME inside the workspace. NOT a sandbox:
                 # filesystem and network are still open. Wrap in bubblewrap/docker if prompts are untrusted.
                 res = subprocess.run(
-                    [sys.executable, "-E", "-s", "-m", "unittest", test_file.name],
+                    [sys.executable, "-E", "-s", "-c", TEST_RUNNER, test_file.stem, *import_roots(test_file, workspace_dir)],
                     cwd=test_file.parent,
                     env={"PATH": os.environ.get("PATH", ""), "HOME": str(test_file.parent), "LANG": "C.UTF-8"},
                     stdin=subprocess.DEVNULL,
@@ -760,11 +885,16 @@ def run_sentry():
         user_msg = (
             f"Architect Specification:\n{spec}\n\n"
             f"Generated Files:\n{render_files(files)}\n\n"
-            f"Automated Check Errors:\n{chr(10).join(deterministic_errors) if deterministic_errors else 'None'}"
+            "Automated checks: all compiled and all tests passed."
         )
 
         emit(task_id, "sentry", "checks", attempt=attempt, checks=checks)
-        qa_review = query_ollama(model, system_prompt, user_msg)
+        if deterministic_errors:
+            # the build is rejected whatever the model says, and a reasoning model can burn minutes (or crash on its
+            # token cap) producing a verdict nobody needs. Forge gets the real errors instead.
+            qa_review = "Review skipped: the automated checks failed, so the build is rejected without asking the review model."
+        else:
+            qa_review = query_ollama(model, system_prompt, user_msg, task_id, "sentry")
         is_model_approved = parse_verdict(qa_review)
         passed = (len(deterministic_errors) == 0) and is_model_approved
         emit(task_id, "sentry", "review", attempt=attempt, text=qa_review, approved=is_model_approved, passed=passed)

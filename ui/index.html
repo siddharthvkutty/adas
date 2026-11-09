@@ -116,7 +116,7 @@ kbd { font: 11.5px var(--mono); padding: 1px 5px; border: 1px solid var(--line-s
 .badge.live i { animation: blink 1.4s ease-in-out infinite; }
 .path { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
 .path code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 44ch; direction: rtl; text-align: left; }
-.actions { margin-left: auto; display: flex; gap: 2px; }
+.actions { margin: 2px 0 0 -8px; width: 100%; display: flex; flex-wrap: wrap; gap: 2px; }
 .alert { margin-top: 18px; padding: 12px 14px; border-left: 3px solid var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); border-radius: 0 8px 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .alert.warn { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); }
 
@@ -144,6 +144,15 @@ kbd { font: 11.5px var(--mono); padding: 1px 5px; border: 1px solid var(--line-s
 .smodel { font: 12px var(--mono); color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .snote { color: var(--muted); font-size: 13px; margin-top: 4px; min-height: 2.7em; }
 .s-idle .sname { color: var(--muted); }
+.s-stopped .dot { border-style: dashed; border-color: var(--faint); }
+.smodel.fb { color: var(--warn); }
+.stream { margin: 0 0 26px; border: 1px solid var(--line); border-radius: 10px; background: var(--code-bg); }
+.stream summary { cursor: pointer; padding: 9px 14px; display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; list-style: none; }
+.stream summary::-webkit-details-marker { display: none; }
+.stream summary i { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--faint)); animation: blink 1.4s ease-in-out infinite; }
+.stream.architect { --c: var(--arch); } .stream.forge { --c: var(--forge); } .stream.sentry { --c: var(--sentry); }
+.stream pre { margin: 0; padding: 0 14px 12px; max-height: 220px; overflow: auto; font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.fbtn.changed::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 8px; border-radius: 50%; background: var(--forge); vertical-align: middle; }
 
 /* tabs */
 .tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--line); margin-bottom: 22px; }
@@ -204,7 +213,7 @@ kbd { font: 11.5px var(--mono); padding: 1px 5px; border: 1px solid var(--line-s
 
 @keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--c) 55%, transparent); } 80%, 100% { box-shadow: 0 0 0 9px transparent; } }
 @keyframes blink { 50% { opacity: 0.35; } }
-@media (prefers-reduced-motion: reduce) { .s-active .dot, .live { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .s-active .dot, .live, .stream summary i { animation: none !important; } }
 
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }
@@ -215,7 +224,6 @@ kbd { font: 11.5px var(--mono); padding: 1px 5px; border: 1px solid var(--line-s
   .compose { margin-top: 3vh; }
   .files { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .flist { display: flex; flex-wrap: wrap; gap: 4px; }
-  .actions { margin-left: -8px; width: 100%; }
   .pipe { margin: 30px 0 24px; }
   .snote { min-height: 4em; }
 }
@@ -249,6 +257,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const ICON = {
   copy: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>',
   again: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.8-4.07M13.5 2.5v3h-3"/></svg>',
+  stop: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/></svg>',
   trash: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 8.5h6.8l.6-8.5"/></svg>',
 };
 const EXAMPLES = [
@@ -321,12 +330,12 @@ function fold(t) {
   const A = (n) => { if (!attempts.has(n)) attempts.set(n, { n, files: null, checks: null, review: null, parse: [] }); return attempts.get(n); };
   for (const e of t.events) {
     const k = e.stage + "." + e.kind;
-    if (k === "architect.start") st.architect = { s: "active", model: e.model };
-    else if (k === "architect.spec") { st.architect.s = "done"; spec = e.spec; }
-    else if (k === "forge.start") { st.forge = { s: "active", model: e.model, attempt: e.attempt }; st.sentry = { s: "idle", model: st.sentry.model }; A(e.attempt); }
+    if (k === "architect.start") st.architect = { s: "active", model: e.model, wanted: e.wanted };
+    else if (k === "architect.spec") { st.architect.s = "done"; st.architect.reused = !!e.reused; spec = e.spec; }
+    else if (k === "forge.start") { st.forge = { s: "active", model: e.model, wanted: e.wanted, attempt: e.attempt }; st.sentry = { s: "idle", model: st.sentry.model, wanted: st.sentry.wanted }; A(e.attempt); }
     else if (k === "forge.parse_retry") { A(e.attempt).parse.push(e); st.forge.note = `Reply ${e.n} of ${e.of} had no usable files`; }
-    else if (k === "forge.files") { st.forge.s = "done"; st.forge.count = Object.keys(e.files).length; A(e.attempt).files = e.files; }
-    else if (k === "sentry.start") { st.sentry = { s: "active", model: e.model, attempt: e.attempt }; A(e.attempt); }
+    else if (k === "forge.files") { st.forge.s = "done"; st.forge.count = Object.keys(e.files).length; A(e.attempt).files = e.files; A(e.attempt).changed = e.changed || []; }
+    else if (k === "sentry.start") { st.sentry = { s: "active", model: e.model, wanted: e.wanted, attempt: e.attempt }; A(e.attempt); }
     else if (k === "sentry.checks") { A(e.attempt).checks = e.checks; st.sentry.checks = e.checks; }
     else if (k === "sentry.review") { st.sentry.s = "done"; st.sentry.passed = e.passed; A(e.attempt).review = e; }
   }
@@ -334,6 +343,7 @@ function fold(t) {
   if (status.startsWith("ERROR_") && st[status.slice(6).toLowerCase()]) st[status.slice(6).toLowerCase()].s = "failed";
   if (status === "FAILED_MAX_RETRIES") st.sentry.s = "failed";
   if (status === "TIMEOUT" || status === "INTERRUPTED") for (const s of STAGES) if (st[s].s === "active") st[s].s = "failed";
+  if (status === "CANCELLED") for (const s of STAGES) if (st[s].s === "active") st[s].s = "stopped";
   const list = [...attempts.values()].sort((a, b) => a.n - b.n);
   return { st, attempts: list, spec };
 }
@@ -351,6 +361,7 @@ function statusInfo(t, f) {
   if (s === "FAILED_MAX_RETRIES") return { label: `Not approved after ${n} attempts`, cls: "bad" };
   if (s === "TIMEOUT") return { label: "Timed out", cls: "bad" };
   if (s === "INTERRUPTED") return { label: "Interrupted", cls: "warn" };
+  if (s === "CANCELLED") return { label: "Cancelled", cls: "" };
   if (s.startsWith("ERROR_")) return { label: `${NAMES[s.slice(6).toLowerCase()] || "A node"} failed`, cls: "bad" };
   return { label: s, cls: "" };
 }
@@ -412,13 +423,13 @@ function renderComposer() {
   ta.focus();
   ta.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit(); });
 }
-async function submit(promptOverride) {
+async function submit(promptOverride, fromTask) {
   const ta = $("#prompt"), btn = $("#go");
   const prompt = (promptOverride ?? ta?.value ?? "").trim();
   if (!prompt) { ta?.focus(); return; }
   if (btn) btn.disabled = true;
   try {
-    const { task_id } = await api("/api/tasks", { action: "submit", prompt });
+    const { task_id } = await api("/api/tasks", { action: "submit", prompt, from_task: fromTask });
     await refresh();
     location.hash = "#/" + task_id;
   } catch (e) {
@@ -438,7 +449,8 @@ function renderPipe(t, f) {
   const loopLabel = retried ? `Attempt ${n} of ${max}` : `Up to ${max} attempts`;
   const note = (s, name) => {
     const x = f.st[s];
-    if (s === "architect") return { idle: "Waiting", active: "Writing the specification", done: "Specification ready", failed: "Failed" }[x.s];
+    if (x.s === "stopped") return "Cancelled";
+    if (s === "architect") return { idle: "Waiting", active: "Writing the specification", done: x.reused ? "Specification reused" : "Specification ready", failed: "Failed" }[x.s];
     if (s === "forge") {
       if (x.note && x.s === "active") return x.note + ", asking again";
       return { idle: "Waiting", active: `Writing the files (attempt ${x.attempt})`, done: `${x.count} file${x.count === 1 ? "" : "s"} written (attempt ${x.attempt})`, failed: "Failed" }[x.s];
@@ -454,7 +466,7 @@ function renderPipe(t, f) {
     ${STAGES.map((s) => `<div class="stn ${s} s-${f.st[s].s}">
       <div class="node"><i class="dot"></i><b class="wire"></b></div>
       <div class="sname">${NAMES[s]}</div>
-      <div class="smodel">${esc(f.st[s].model || "")}&nbsp;</div>
+      <div class="smodel${f.st[s].wanted ? " fb" : ""}"${f.st[s].wanted ? ` title="${esc(f.st[s].wanted)} isn't installed, so this model was used instead"` : ""}>${esc(f.st[s].model || "")}&nbsp;</div>
       <div class="snote">${esc(note(s))}</div></div>`).join("")}
   </section>`;
 }
@@ -465,17 +477,18 @@ function renderFiles(t, f, u) {
   const names = Object.keys(a.files);
   const file = names.includes(u.file) ? u.file : names.find((x) => /^(?!test_).*\.py$/.test(x)) || names[0];
   const lines = a.files[file].replace(/\n$/, "").split("\n");
-  const chips = withFiles.length > 1 ? `<div class="picker">Attempt ${withFiles.map((x) => `<button class="achip ${verdictOf(x, false)}" data-act="attempt" data-n="${x.n}" aria-pressed="${x.n === a.n}"><i></i>${x.n}</button>`).join("")}</div>` : "";
+  const chips = withFiles.length > 1 ? `<div class="picker">Attempt ${withFiles.map((x) => `<button class="achip ${verdictOf(x, false)}" data-act="attempt" data-n="${x.n}" aria-pressed="${x.n === a.n}"><i></i>${x.n}</button>`).join("")}${(a.changed || []).length ? '<span class="hint" style="margin-left:12px">The dot marks files changed in this attempt</span>' : ""}</div>` : "";
   return `${chips}<div class="files">
-    <div class="flist">${names.map((n) => `<button class="fbtn" data-act="file" data-f="${esc(n)}"${n === file ? ' aria-current="true"' : ""}>${esc(n)}</button>`).join("")}</div>
+    <div class="flist">${names.map((n) => `<button class="fbtn${(a.changed || []).includes(n) ? " changed" : ""}" data-act="file" data-f="${esc(n)}"${n === file ? ' aria-current="true"' : ""}>${esc(n)}</button>`).join("")}</div>
     <div class="code"><div class="codehead"><span>${esc(file)}</span><button class="iconbtn" data-act="copyfile" data-f="${esc(file)}" data-n="${a.n}" aria-label="Copy file contents">${ICON.copy}Copy</button></div>
     <div class="codebody"><div class="nums" aria-hidden="true">${lines.map((_, i) => i + 1).join("\n")}</div><pre>${esc(lines.join("\n"))}</pre></div></div>
   </div>`;
 }
+const reviewed = (f) => f.attempts.filter((a) => a.checks || a.review || a.parse.length);
 function renderReview(t, f, u) {
-  if (!f.attempts.length) return `<p class="blank">Sentry's checks and review appear here once the first attempt is written.</p>`;
+  if (!reviewed(f).length) return `<p class="blank">Sentry's checks and review appear here once the first attempt is written.</p>`;
   const live = ACTIVE.includes(t.status);
-  return [...f.attempts].reverse().map((a) => {
+  return [...reviewed(f)].reverse().map((a) => {
     const v = verdictOf(a, live && !a.review);
     const label = { ok: "Approved", bad: "Rejected", run: "In progress", none: "No verdict" }[v];
     const checks = (a.checks || []).map((c, i) => {
@@ -496,10 +509,10 @@ function describe(e, t) {
   const k = e.stage + "." + e.kind;
   switch (k) {
     case "architect.start": return "Started writing the specification";
-    case "architect.spec": return `Specification ready (${e.spec.split(/\s+/).length} words)`;
+    case "architect.spec": return e.reused ? "Reused the specification from an earlier build" : `Specification ready (${e.spec.split(/\s+/).length} words)`;
     case "forge.start": return e.attempt > 1 ? `Started attempt ${e.attempt}, using Sentry's feedback` : "Started writing the files";
     case "forge.parse_retry": return `Reply ${e.n} of ${e.of} had no usable files: ${e.error}`;
-    case "forge.files": return `Wrote ${Object.keys(e.files).length} files (attempt ${e.attempt})`;
+    case "forge.files": return e.changed && e.changed.length ? `Changed ${e.changed.length} of ${Object.keys(e.files).length} files (attempt ${e.attempt})` : `Wrote ${Object.keys(e.files).length} files (attempt ${e.attempt})`;
     case "sentry.start": return `Started checking attempt ${e.attempt}`;
     case "sentry.checks": return `${e.checks.filter((c) => c.ok).length} of ${e.checks.length} checks passed`;
     case "sentry.review": return `${e.passed ? "Approved" : "Rejected"} attempt ${e.attempt}`;
@@ -510,7 +523,7 @@ function describe(e, t) {
 function renderActivity(t) {
   const rows = [`<div class="ev nexus"><span class="at">0s</span><i class="bar"></i><span class="tx"><span class="who">Nexus</span>Task submitted</span></div>`];
   for (const e of t.events) {
-    const bad = (e.kind === "complete" && t.status !== "APPROVED") || e.kind === "parse_retry" || (e.kind === "review" && !e.passed);
+    const bad = (e.kind === "complete" && t.status !== "APPROVED" && t.status !== "CANCELLED") || e.kind === "parse_retry" || (e.kind === "review" && !e.passed);
     rows.push(`<div class="ev ${e.stage}${bad ? " bad" : ""}"><span class="at">${dur(e.t - t.created)}</span><i class="bar"></i><span class="tx"><span class="who">${NAMES[e.stage] || e.stage}</span>${esc(describe(e, t))}</span></div>`);
   }
   return `<div class="log">${rows.join("")}</div>`;
@@ -535,16 +548,27 @@ function renderTask(t) {
         ${elapsed}
         ${t.workspace_dir ? `<span class="path"><code title="${esc(t.workspace_dir)}">&lrm;${esc(t.workspace_dir)}</code><button class="iconbtn" data-act="copypath" aria-label="Copy folder path">${ICON.copy}</button></span>` : ""}
         <span class="actions">
-          <button class="iconbtn" data-act="again">${ICON.again}Run again</button>
-          <button class="iconbtn" data-act="remove"${t.status === "RUNNING" ? ' disabled title="A running build can\'t be removed"' : ""}>${ICON.trash}Remove</button>
+          ${live ? `<button class="iconbtn" data-act="cancel">${ICON.stop}Cancel</button>` : `<button class="iconbtn" data-act="again">${ICON.again}Run again</button>${f.spec ? `<button class="iconbtn" data-act="rebuild" title="Skip the Architect and build from this specification">${ICON.again}Rebuild from spec</button>` : ""}`}
+          <button class="iconbtn" data-act="remove"${t.status === "RUNNING" ? ' disabled title="Cancel the build first"' : ""}>${ICON.trash}Remove</button>
         </span>
       </div>
       ${failedNote}
     </header>
     ${renderPipe(t, f)}
-    <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button class="tab" role="tab" data-act="tab" data-t="${k}" aria-selected="${k === tab}">${l}${k === "review" && f.attempts.length ? `<small>${f.attempts.length}</small>` : ""}</button>`).join("")}</div>
+    ${live && t.live ? `<details class="stream ${t.live.stage}" data-id="live"${u.closed?.has("live") ? "" : " open"}><summary><i></i><span id="livehead"></span></summary><pre id="livetxt" tabindex="0" aria-label="Live model output"></pre></details>` : ""}
+    <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button class="tab" role="tab" data-act="tab" data-t="${k}" aria-selected="${k === tab}">${l}${k === "review" && reviewed(f).length ? `<small>${reviewed(f).length}</small>` : ""}</button>`).join("")}</div>
     <div role="tabpanel">${body}</div>`;
   document.title = `${info.label}: ${t.prompt.slice(0, 50)}`;
+  updateLive();
+}
+const VERB = { architect: "writing the specification", forge: "writing code", sentry: "reviewing" };
+function updateLive() {
+  const c = S.route.kind === "task" && S.cache.get(S.route.id), pre = $("#livetxt");
+  if (!pre || !c || !c.live) return;
+  const l = c.live, near = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40 || !pre.textContent;
+  const thinking = /<think>/.test(l.tail) && !/<\/think>/.test(l.tail);
+  $("#livehead").textContent = `${NAMES[l.stage]} is ${thinking ? "thinking" : VERB[l.stage]}, about ${l.tokens.toLocaleString()} tokens so far`;
+  if (pre.textContent !== l.tail) { pre.textContent = l.tail; if (near) pre.scrollTop = pre.scrollHeight; }
 }
 
 function render() {
@@ -577,14 +601,14 @@ async function refresh() {
       const id = S.route.id, c = S.cache.get(id), meta = S.tasks.find((x) => x.id === id);
       if (!meta) { S.cache.delete(id); S.missing.add(id); }
       else if (!c || ACTIVE.includes(c.status) || c.status !== meta.status) {
-        const d = await api(`/api/tasks/${id}?after=${c ? c.events.length : 0}`);
+        const d = await api(`/api/tasks/${id}?after=${c ? c.events.length : 0}`);  // d.live is the model's partial output
         const events = c && c.events.length <= d.total ? c.events.concat(d.events) : d.events;
         S.cache.set(id, { ...d, events });
         S.missing.delete(id);
       }
       const cur = S.cache.get(id);
-      const sig = id + "|" + (cur ? cur.events.length + cur.status : "x") + "|" + S.missing.has(id);
-      if (sig !== S.sig) { S.sig = sig; render(); } else renderSide();
+      const sig = id + "|" + (cur ? cur.events.length + cur.status + (cur.live ? "L" + cur.live.stage : "") : "x") + "|" + S.missing.has(id);
+      if (sig !== S.sig) { S.sig = sig; render(); } else { renderSide(); updateLive(); }
     } else renderSide();
   } catch (e) { /* Nexus unreachable: keep showing the last state and try again */ }
 }
@@ -608,6 +632,8 @@ document.addEventListener("click", async (ev) => {
     copy(a.files[el.dataset.f], el);
   }
   else if (act === "again") { el.disabled = true; await submit(c.prompt); }
+  else if (act === "rebuild") { el.disabled = true; await submit(c.prompt, c.id); }
+  else if (act === "cancel") { el.disabled = true; await api("/api/tasks", { action: "cancel", task_id: id }); S.cache.delete(id); refresh(); }
   else if (act === "remove") {
     if (!confirm("Remove this build from the history? The generated files stay on disk.")) return;
     await api("/api/tasks", { action: "delete", task_id: id });

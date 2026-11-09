@@ -16,7 +16,7 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 | Node | Port | Role | Default model |
 |------|------|------|---------------|
 | **Nexus** | 8001 | Web dashboard, task history and queue; the CLI prompt still works | none |
-| **Architect** | 8002 | Expands the goal into a technical specification | `qwen2.5:7b` |
+| **Architect** | 8002 | Turns the goal into a short specification: at most `MAX_SPEC_FILES` files, one flat folder, standard library only | `qwen2.5:7b` |
 | **Forge** | 8003 | Generates the files as `=== FILE: path ===` blocks and writes them to the workspace | `qwen2.5-coder:14b` |
 | **Sentry** | 8004 | Compiles and tests the code, then reviews it against the spec | `deepseek-r1:8b` |
 
@@ -30,7 +30,7 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 2. **Architect** returns a specification (architecture, file list, interfaces, acceptance criteria and tests).
 3. **Forge** asks its model for `=== FILE: path ===` blocks (raw contents, no JSON escaping), validates them, clears the previous attempt's files and writes the new set to `workspace/<task_id>/`.
 4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py` (a Python project with no tests fails automatically), then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
-5. On rejection, Sentry returns the errors and critique to Forge, which regenerates the full file set. After `MAX_RETRIES` attempts, the task ends as `FAILED_MAX_RETRIES`.
+5. On rejection, Sentry returns the errors and critique to Forge, which replies with only the files it changes (`=== DELETE: path ===` removes one). Forge merges that patch into the previous file set. After `MAX_RETRIES` attempts, the task ends as `FAILED_MAX_RETRIES`.
 
 ## Dashboard
 Nexus serves a single static page (`ui/index.html`, vanilla JS, no build step or external assets) and a small JSON API on its own port.
@@ -38,14 +38,17 @@ Nexus serves a single static page (`ui/index.html`, vanilla JS, no build step or
 - **Persistence:** `TaskStore` keeps tasks in memory and mirrors each to `workspace/<task_id>.json` on every change (atomic replace). The file sits beside the task directory because Forge clears that directory every attempt. Tasks still running at restart load as `INTERRUPTED`.
 - **Polling:** the page polls every 1.5 s and fetches only new events (`?after=N`). Polling was chosen over WebSockets or SSE because builds take minutes.
 - **Queue:** one worker thread runs tasks in order, since Ollama keeps one model in memory.
+- **Live output:** `query_ollama` streams the reply. About once a second it sends the last 4000 characters to Nexus, which holds them in memory (not in `task.json`) for the page to show.
+- **Cancel:** Nexus marks the task `CANCELLED`. Nodes learn of it from Nexus's reply to every `emit()` and every live-output update, so cancellation is checked between steps and during generation. During generation the node drops its connection to Ollama, which stops the model. The same signal stops orphaned nodes after a timeout, a delete or a Nexus restart.
+- **Rebuild from spec:** a task created with a reused specification starts at Forge.
 - **Origin guard:** every node rejects requests whose `Host` or `Origin` is not localhost, and POSTs that are not `application/json` (which browsers must preflight). Without this, any website you visit could submit a prompt that Sentry would then run as code.
 - **API:** `GET /`, `/api/tasks`, `/api/tasks/<id>?after=N`, `/api/health`; `POST` with `action` set to `submit` or `delete`.
 
 ## Design decisions
 - **Ack-then-work:** every node acknowledges a request immediately and does the slow LLM work in a background thread, so no HTTP call stays open for minutes.
 - **One model in memory at a time:** requests use `keep_alive: 0`, because the pipeline is sequential and this keeps VRAM free for the next stage.
-- **Model fallback:** if a preferred model is not installed, the node falls back to an installed one so the system still runs.
-- **Deterministic checks before the LLM:** syntax and test failures are real signals, and Sentry passes them to its reviewer and on to Forge.
+- **Model fallback:** if a preferred model is not installed, the node falls back to the first installed one (never a prefix guess) so the system still runs. Events carry the model that really ran, and the dashboard flags a fallback. Resolved names are cached for 30 s.
+- **Deterministic checks before the LLM:** syntax and test failures are real signals. If any fail, Sentry skips the review model (it cannot change the outcome, and a reasoning model can spend minutes on it) and sends the errors straight to Forge. Tests run with the test's folder and each parent up to the task folder on `sys.path`, since generated projects nest code and tests.
 
 ## Reliability and safety
 - **Failure reporting:** a crash in any stage is caught, printed with its traceback and reported to Nexus as `ERROR_<STAGE>`. Nexus also stops waiting after `TASK_TIMEOUT`.
@@ -106,6 +109,6 @@ workspace/           generated projects and task history (git-ignored)
 - **Python only:** Sentry can only compile and run Python tests. Other languages get the LLM review alone.
 - **Small-model quality:** local 7B to 14B models do best on small, well-specified projects. Multi-file projects with tight interface agreement may fail after the retry limit.
 - **One task at a time:** builds queue behind each other. History persists, but a build interrupted by a restart is not resumed.
-- **Whole-project regeneration:** each retry regenerates every file (earlier attempts' files are cleared first).
+- **Patch retries can miss things:** Forge sees the full previous files but only rewrites the ones it names, so a fix that needs a change in a file it forgot to mention is caught only by the next Sentry pass.
 - **Local only:** nodes bind to `127.0.0.1`. Running them on separate machines would need configurable hosts and a shared workspace.
-- **Possible additions:** per-file patching on retries, pluggable test runners for other languages, and a concurrent task queue.
+- **Possible additions:** resuming a failed build from its last good stage, pluggable test runners for other languages, and a concurrent task queue.
