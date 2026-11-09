@@ -6,7 +6,7 @@ A zero-dependency multi-agent coding pipeline powered by local LLMs via [Ollama]
 
 | Node | Port | Role | Default model |
 |------|------|------|---------------|
-| **Nexus** | 8001 | CLI; dispatches tasks and prints the final report | none |
+| **Nexus** | 8001 | Web dashboard, task history and queue (the terminal prompt still works) | none |
 | **Architect** | 8002 | Expands the goal into a technical specification | `qwen2.5:7b` |
 | **Forge** | 8003 | Generates the files (including tests) and writes them to the workspace | `qwen2.5-coder:14b` |
 | **Sentry** | 8004 | Compiles and tests the code, then reviews it against the spec | `deepseek-r1:8b` |
@@ -28,12 +28,23 @@ Nexus -> Architect -> Forge -> Sentry --> APPROVED / FAILED --> Nexus
    ./start_tmux.sh && tmux attach -t adas   # you start in the Nexus pane
    ```
    or in four terminals: `./nexus.py`, `./architect.py`, `./forge.py`, `./sentry.py`.
-3. At the Nexus prompt, describe the project. Naming the language, `unittest` and the file names works best:
+3. Open **http://127.0.0.1:8001**, describe the project and press Start build. Naming the language, `unittest` and the file names works best:
    ```text
-   [Nexus] Enter project specification or goal: A Python module stack.py with a Stack class (push, pop, peek, is_empty; pop on empty raises IndexError) and unittest tests in test_stack.py
+   A Python module stack.py with a Stack class (push, pop, peek, is_empty; pop on empty raises IndexError) and unittest tests in test_stack.py
    ```
+   You can also type the description at the Nexus terminal prompt instead.
 
-Output goes to `workspace/<task_id>/`. Nexus prints the final status, attempt count and QA report.
+Output goes to `workspace/<task_id>/`.
+
+## The dashboard
+
+- **History:** every build is listed in the sidebar, grouped by day, and survives restarts. Each is saved as `workspace/<task_id>.json`. Removing a build deletes that record only; the generated files stay on disk.
+- **Pipeline strip:** shows which of Architect, Forge and Sentry is working, and the retry loop with the current attempt.
+- **Tabs:** Files (per attempt, with copy), Review (checks and Sentry's critique for every attempt), Specification, and Activity (timestamped log). Tabs are linkable, for example `#/task_<id>/review`.
+- **Queue:** one build runs at a time; others wait in the queue.
+- **Status:** the sidebar footer shows whether Ollama and the three nodes are reachable.
+
+The dashboard and nodes only accept requests from `127.0.0.1`/`localhost` pages, so other websites can't trigger builds through your browser.
 
 ## How a build is judged
 
@@ -65,7 +76,8 @@ If a prompt fills `NUM_CTX` or a reply hits `NUM_PREDICT`, the node stops with a
 
 ## Troubleshooting
 
-- **`ERROR_<STAGE>` status:** that node crashed; its pane has the traceback.
+- **`<Stage> failed` status:** that node crashed; its pane has the traceback, and the dashboard shows the message.
+- **Dashboard shows a service in red:** that node (or Ollama) isn't reachable; start it with `./start_tmux.sh`.
 - **Forge fails with "never produced a valid file map":** the raw replies are in `workspace/<task_id>/.raw_attempt*.txt`.
 - **Model returns no answer or a "token" error:** raise `NUM_PREDICT` or `NUM_CTX`.
 
@@ -77,4 +89,4 @@ python3 test_adas.py   # no Ollama needed; uses a fake LLM
 
 ## Limits
 
-Python projects only (other languages get the LLM review alone), one task at a time, nodes bound to `127.0.0.1`. Forge writes both the code and its tests, so passing tests are weaker evidence than independent ones.
+Python projects only (other languages get the LLM review alone), one build at a time (others queue), nodes bound to `127.0.0.1`. Forge writes both the code and its tests, so passing tests are weaker evidence than independent ones.

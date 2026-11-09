@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run self-check validation of ADAS core utilities and IPC pipeline."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -133,11 +134,14 @@ def _run_pipeline(llm_script, label):
     adas.WORKSPACE_BASE = base
     adas.query_ollama = lambda model, system, user: llm_script(model, user)
     adas.MAX_RETRIES = 3
-    done, finished = {}, threading.Event()
+    done, finished, events = {}, threading.Event(), []
 
     def nexus(data):
-        done.update(data)
-        finished.set()
+        if data.get("action") == "event":
+            events.append((data["stage"], data["kind"], data["data"]))
+        else:
+            done.update(data)
+            finished.set()
 
     servers = [adas.NodeServer(adas.PORTS["nexus"], nexus)]
 
@@ -160,7 +164,7 @@ def _run_pipeline(llm_script, label):
     try:
         adas.post_json(adas.PORTS["architect"], {"task_id": "t1", "prompt": "do it"}, timeout=10)
         assert finished.wait(30), f"{label}: pipeline hung and Nexus was never notified"
-        return dict(done), base
+        return {**done, "events": list(events)}, base
     finally:
         for s_ in servers:
             s_.shutdown()
@@ -185,6 +189,13 @@ def test_pipeline_reject_then_retry_then_approve():
     try:
         assert res["status"] == "APPROVED" and res["attempt"] == 2, res
         assert calls == {"forge": 2, "sentry": 2}, calls
+        kinds = [(st, k) for st, k, _ in res["events"]]
+        assert kinds[:2] == [("architect", "start"), ("architect", "spec")], kinds
+        assert kinds.count(("forge", "files")) == 2 and kinds.count(("sentry", "review")) == 2, kinds
+        reviews = [d for st, k, d in res["events"] if k == "review"]
+        assert [r["passed"] for r in reviews] == [False, True]
+        first_checks = [d for st, k, d in res["events"] if k == "checks"][0]["checks"]
+        assert any(not c["ok"] for c in first_checks)
         print("[PASS] test_pipeline_reject_then_retry_then_approve")
     finally:
         shutil.rmtree(base)
@@ -308,6 +319,80 @@ def test_check_response():
     print("[PASS] test_check_response")
 
 
+def test_task_store_persists_and_reloads():
+    base = Path(tempfile.mkdtemp())
+    saved = adas.WORKSPACE_BASE
+    adas.WORKSPACE_BASE = base
+    try:
+        st = adas.TaskStore()
+        a, b = st.create("first")["id"], st.create("second")["id"]
+        assert a != b
+        st.start(a)
+        st.event(a, "forge", "files", {"attempt": 2, "files": {"x.py": "1"}, "workspace_dir": "/w"})
+        t = st.get(a, after=0)
+        assert t["status"] == "RUNNING" and t["attempt"] == 2 and t["workspace_dir"] == "/w" and t["total"] == 1
+        assert st.get(a, after=1)["events"] == []
+        st.event("task_nope", "forge", "x", {})  # unknown task: ignored
+        assert not st.delete(a), "a running task must not be deletable"
+        st.finish(a, "APPROVED", "ok")
+        st.finish(a, "TIMEOUT", "late")  # a late verdict must not overwrite the result
+        assert st.get(a)["status"] == "APPROVED"
+        assert [x["id"] for x in st.summaries()] == [b, a] and "events" not in st.summaries()[0]
+
+        (base / "task_999.json").write_text("{not json")
+        st2 = adas.TaskStore()  # restart: b was still queued
+        assert st2.get(b)["status"] == "INTERRUPTED" and st2.get(a)["status"] == "APPROVED"
+        assert st2.delete(b) and not (base / f"{b}.json").exists() and st2.get(b) is None
+        print("[PASS] test_task_store_persists_and_reloads")
+    finally:
+        adas.WORKSPACE_BASE = saved
+        shutil.rmtree(base)
+
+
+def test_dashboard_api_and_origin_guard():
+    import http.client
+
+    base = Path(tempfile.mkdtemp())
+    saved = adas.WORKSPACE_BASE
+    adas.WORKSPACE_BASE = base
+    store = adas.TaskStore()
+    submitted = []
+    post, get = adas.make_nexus_handlers(store, lambda p: submitted.append(p) or store.create(p)["id"])
+    server = adas.NodeServer(8921, post, get)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def call(method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", 8921, timeout=5)
+        h = {"Content-Type": "application/json", **(headers or {})}
+        c.request(method, path, json.dumps(body) if body is not None else None, h)
+        r = c.getresponse()
+        return r.status, r.read()
+
+    try:
+        code, page = call("GET", "/")
+        assert code == 200 and b"<html" in page.lower(), code
+        code, out = call("POST", "/", {"action": "submit", "prompt": "make a stack"})
+        tid = json.loads(out)["task_id"]
+        assert code == 200 and submitted == ["make a stack"]
+        assert call("POST", "/", {"action": "submit", "prompt": "  "})[0] == 400
+        assert [t["id"] for t in json.loads(call("GET", "/api/tasks")[1])] == [tid]
+        assert json.loads(call("GET", f"/api/tasks/{tid}?after=0")[1])["prompt"] == "make a stack"
+        assert call("GET", "/api/tasks/task_1")[0] == 404 and call("GET", "/api/tasks/../etc")[0] == 404
+
+        # other websites must not be able to drive the nodes through the browser
+        assert call("POST", "/", {"action": "submit", "prompt": "x"}, {"Content-Type": "text/plain"})[0] == 403
+        assert call("POST", "/", {"action": "submit", "prompt": "x"}, {"Origin": "http://evil.example"})[0] == 403
+        assert call("POST", "/", {"action": "submit", "prompt": "x"}, {"Host": "evil.example:8921"})[0] == 403
+        assert call("GET", "/api/tasks", headers={"Host": "evil.example"})[0] == 403
+        assert call("POST", "/", {"action": "submit", "prompt": "ok"}, {"Origin": "http://127.0.0.1:8921"})[0] == 200
+        assert submitted == ["make a stack", "ok"], submitted
+        print("[PASS] test_dashboard_api_and_origin_guard")
+    finally:
+        server.shutdown()
+        adas.WORKSPACE_BASE = saved
+        shutil.rmtree(base)
+
+
 def main():
     print("Running ADAS self-check suite...")
     test_parse_files()
@@ -323,6 +408,8 @@ def main():
     test_pipeline_stale_files_from_old_attempt_are_removed()
     test_pipeline_requires_tests_and_isolates_env()
     test_check_response()
+    test_task_store_persists_and_reloads()
+    test_dashboard_api_and_origin_guard()
     print("All ADAS checks passed!")
 
 

@@ -8,14 +8,14 @@ ADAS is a multi-agent coding pipeline that turns a one-line project description 
 - **Zero dependencies:** only the Python standard library (`http.server`, `urllib`, `threading`, `subprocess`, `py_compile`).
 - **Separation of roles:** a different model for planning, coding and review, so each is matched to its job.
 - **Self-correcting:** deterministic checks (compile and unit tests) plus an LLM review drive an automatic fix loop.
-- **Observable:** each stage prints what it is doing, and failures are reported rather than silent.
+- **Observable:** a web dashboard shows each stage live, with history; each node also prints what it is doing, and failures are reported rather than silent.
 
 ## Architecture
 Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic lives in `adas.py`; `nexus.py`, `architect.py`, `forge.py` and `sentry.py` are thin launchers.
 
 | Node | Port | Role | Default model |
 |------|------|------|---------------|
-| **Nexus** | 8001 | Interactive CLI; dispatches tasks and prints the final report | none |
+| **Nexus** | 8001 | Web dashboard, task history and queue; the CLI prompt still works | none |
 | **Architect** | 8002 | Expands the goal into a technical specification | `qwen2.5:7b` |
 | **Forge** | 8003 | Generates the files as `=== FILE: path ===` blocks and writes them to the workspace | `qwen2.5-coder:14b` |
 | **Sentry** | 8004 | Compiles and tests the code, then reviews it against the spec | `deepseek-r1:8b` |
@@ -26,11 +26,20 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
                                      ▲               │
                                      └── feedback ◄──┘  (REJECTED, up to MAX_RETRIES)
 ```
-1. **Nexus** sends the goal to Architect and waits for a verdict.
+1. **Nexus** queues the goal (from the dashboard or the terminal), sends it to Architect and waits for a verdict.
 2. **Architect** returns a specification (architecture, file list, interfaces, acceptance criteria and tests).
 3. **Forge** asks its model for `=== FILE: path ===` blocks (raw contents, no JSON escaping), validates them, clears the previous attempt's files and writes the new set to `workspace/<task_id>/`.
 4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py` (a Python project with no tests fails automatically), then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
 5. On rejection, Sentry returns the errors and critique to Forge, which regenerates the full file set. After `MAX_RETRIES` attempts, the task ends as `FAILED_MAX_RETRIES`.
+
+## Dashboard
+Nexus serves a single static page (`ui/index.html`, vanilla JS, no build step or external assets) and a small JSON API on its own port.
+- **Events:** each node calls `emit()` at its milestones (spec ready, files written, checks, review). Nexus appends them to the task and the page folds them into the pipeline strip, file viewer, review and activity views. Emitting never raises, so telemetry cannot break a build.
+- **Persistence:** `TaskStore` keeps tasks in memory and mirrors each to `workspace/<task_id>.json` on every change (atomic replace). The file sits beside the task directory because Forge clears that directory every attempt. Tasks still running at restart load as `INTERRUPTED`.
+- **Polling:** the page polls every 1.5 s and fetches only new events (`?after=N`). Polling was chosen over WebSockets or SSE because builds take minutes.
+- **Queue:** one worker thread runs tasks in order, since Ollama keeps one model in memory.
+- **Origin guard:** every node rejects requests whose `Host` or `Origin` is not localhost, and POSTs that are not `application/json` (which browsers must preflight). Without this, any website you visit could submit a prompt that Sentry would then run as code.
+- **API:** `GET /`, `/api/tasks`, `/api/tasks/<id>?after=N`, `/api/health`; `POST` with `action` set to `submit` or `delete`.
 
 ## Design decisions
 - **Ack-then-work:** every node acknowledges a request immediately and does the slow LLM work in a background thread, so no HTTP call stays open for minutes.
@@ -80,11 +89,12 @@ nexus.py, architect.py, forge.py, sentry.py   one-line launchers
 start_tmux.sh        launches all four nodes in a tmux dashboard
 download_models.sh   pulls the default Ollama models
 test_adas.py         self-check suite (run: python3 test_adas.py)
-workspace/           generated projects (git-ignored)
+ui/index.html        the web dashboard (served by Nexus)
+workspace/           generated projects and task history (git-ignored)
 ```
 
 ## Testing
-`python3 test_adas.py` needs no Ollama. It covers file-block parsing, think-tag stripping, verdict parsing, the HTTP layer and path safety. It also runs real Architect, Forge and Sentry nodes against a fake LLM for these cases:
+`python3 test_adas.py` needs no Ollama. It also covers the task store, the dashboard API and the origin guard. It covers file-block parsing, think-tag stripping, verdict parsing, the HTTP layer and path safety. It also runs real Architect, Forge and Sentry nodes against a fake LLM for these cases:
 - reject, then retry, then approve;
 - stale files from an earlier attempt being removed;
 - missing tests failing the build, and tests running without the parent environment;
@@ -95,7 +105,7 @@ workspace/           generated projects (git-ignored)
 - **Same author for code and tests:** Forge writes both, so passing tests are weaker evidence than independent ones.
 - **Python only:** Sentry can only compile and run Python tests. Other languages get the LLM review alone.
 - **Small-model quality:** local 7B to 14B models do best on small, well-specified projects. Multi-file projects with tight interface agreement may fail after the retry limit.
-- **One task at a time:** Nexus blocks on each task, and nothing is persisted if a node restarts mid-run.
+- **One task at a time:** builds queue behind each other. History persists, but a build interrupted by a restart is not resumed.
 - **Whole-project regeneration:** each retry regenerates every file (earlier attempts' files are cleared first).
 - **Local only:** nodes bind to `127.0.0.1`. Running them on separate machines would need configurable hosts and a shared workspace.
 - **Possible additions:** per-file patching on retries, pluggable test runners for other languages, and a concurrent task queue.

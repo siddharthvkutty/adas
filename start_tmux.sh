@@ -24,4 +24,5 @@ tmux select-pane -t "$SENTRY" -T "Sentry"
 tmux select-pane -t "$NEXUS"
 
 echo "ADAS 4-node dashboard launched in tmux session '$SESSION'."
-echo "Attach with: tmux attach -t $SESSION"
+echo "Dashboard: http://127.0.0.1:${NEXUS_PORT:-8001}"
+echo "Terminal logs: tmux attach -t $SESSION"
