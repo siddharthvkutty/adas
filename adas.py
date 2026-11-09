@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -38,11 +39,19 @@ MODELS = {
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434")
 WORKSPACE_BASE = Path(os.getenv("WORKSPACE_DIR", "./workspace")).resolve()
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", 3))
+MAX_PARSE_RETRIES = int(os.getenv("MAX_PARSE_RETRIES", 3))  # Forge re-asks the model when its output is unusable
+# Ollama defaults to a 4096-token window; reasoning models overflow it, Ollama then discards the prompt and the call rambles
+NUM_CTX = int(os.getenv("NUM_CTX", 12288))
+NUM_PREDICT = int(os.getenv("NUM_PREDICT", 8192))  # hard cap on generated tokens so a runaway reply ends
+TASK_TIMEOUT = int(os.getenv("TASK_TIMEOUT", 3600))  # seconds Nexus waits for a verdict before giving up
 
 
 # --- Stdlib HTTP & Networking ---
 # ponytail: stdlib http.server and urllib instead of fastapi/flask/requests dependencies
-class NodeServer(http.server.HTTPServer):
+class NodeServer(http.server.ThreadingHTTPServer):
+    # threaded so a node is never deaf to new requests while it is busy
+    daemon_threads = True
+
     def __init__(self, port, handler_fn):
         self.handler_fn = handler_fn
         super().__init__(("127.0.0.1", port), _RequestHandler)
@@ -50,13 +59,17 @@ class NodeServer(http.server.HTTPServer):
 
 class _RequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
-        resp = self.server.handler_fn(body)
-        self.send_response(200)
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            resp, code = self.server.handler_fn(body) or {"status": "ok"}, 200
+        except Exception as e:
+            traceback.print_exc()
+            resp, code = {"status": "error", "error": f"{type(e).__name__}: {e}"}, 500
+        self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps(resp or {"status": "ok"}).encode("utf-8"))
+        self.wfile.write(json.dumps(resp).encode("utf-8"))
 
     def log_message(self, format, *args):
         pass  # suppress raw HTTP request logs to keep terminal focused
@@ -71,6 +84,76 @@ def post_json(port, data, timeout=900):
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+# --- Failure reporting ---
+# Every node acks a request immediately and does its work in a background thread, so a crash there has
+# no HTTP caller to see it. run_stage() catches it, prints it and tells Nexus so the pipeline never hangs silently.
+def report_failure(task_id, stage, err, attempt=0, workspace_dir=""):
+    print(f"[{stage.upper()}] FAILED task {task_id}: {type(err).__name__}: {err}")
+    try:
+        post_json(
+            PORTS["nexus"],
+            {
+                "action": "complete",
+                "task_id": task_id,
+                "status": f"ERROR_{stage.upper()}",
+                "workspace_dir": str(workspace_dir),
+                "attempt": attempt,
+                "report": f"{stage} crashed: {type(err).__name__}: {err}",
+            },
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"[{stage.upper()}] Could not notify Nexus: {e}")
+
+
+def run_stage(task_id, stage, fn, attempt=0, workspace_dir=""):
+    def worker():
+        try:
+            fn()
+        except Exception as e:
+            traceback.print_exc()
+            report_failure(task_id, stage, e, attempt, workspace_dir)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def forward(task_id, stage, port, data):
+    """Hand work to the next node in the background; if it can't be delivered, Nexus is told."""
+    run_stage(
+        task_id, stage, lambda: post_json(port, data, timeout=30),
+        data.get("attempt", 0), data.get("workspace_dir", ""),
+    )
+
+
+# --- Path safety ---
+def safe_join(base, rel):
+    """Resolve rel under base, rejecting absolute paths, '..' escapes and empty/odd names."""
+    base = Path(base).resolve()
+    if not isinstance(rel, str) or not rel.strip() or "\0" in rel:
+        raise ValueError(f"invalid file path: {rel!r}")
+    target = (base / rel).resolve()
+    if target == base or not target.is_relative_to(base):
+        raise ValueError(f"unsafe file path outside workspace: {rel!r}")
+    return target
+
+
+def workspace_for(task_id):
+    return safe_join(WORKSPACE_BASE, str(task_id))
+
+
+def sanitize_files(files, workspace_dir):
+    """Validate a model-produced file map: {relative path: text}. Returns it with normalised paths."""
+    if not isinstance(files, dict) or not files:
+        raise ValueError("expected a non-empty JSON object mapping file paths to file contents")
+    clean = {}
+    for rel, content in files.items():
+        target = safe_join(workspace_dir, rel)
+        if not isinstance(content, str):
+            raise ValueError(f"contents of {rel!r} must be a string, got {type(content).__name__}")
+        clean[target.relative_to(Path(workspace_dir).resolve()).as_posix()] = content
+    return clean
 
 
 # --- Ollama Client & Model Resolver ---
@@ -96,6 +179,17 @@ def resolve_model(preferred):
     return available[0]
 
 
+def strip_think(text):
+    # reasoning models (deepseek-r1) prefix replies with <think>...</think>; an unclosed block means the reply was cut off
+    return re.sub(r"<think>.*?(?:</think>|\Z)", "", text, flags=re.DOTALL).strip()
+
+
+def parse_verdict(review):
+    # tolerate markdown the model adds around the label, e.g. "**VERDICT:** APPROVED"
+    m = re.search(r"VERDICT\W*(APPROVED|REJECTED)", review, re.IGNORECASE)
+    return bool(m) and m.group(1).upper() == "APPROVED"
+
+
 def query_ollama(model, system_prompt, user_prompt):
     active_model = resolve_model(model)
     payload = {
@@ -107,6 +201,7 @@ def query_ollama(model, system_prompt, user_prompt):
         "stream": False,
         # ponytail: evict model immediately after use; pipeline is sequential so only one model needs RAM at a time
         "keep_alive": 0,
+        "options": {"num_ctx": NUM_CTX, "num_predict": NUM_PREDICT},
     }
     req = urllib.request.Request(
         f"{OLLAMA_HOST}/api/chat",
@@ -115,7 +210,13 @@ def query_ollama(model, system_prompt, user_prompt):
     )
     with urllib.request.urlopen(req, timeout=600) as resp:
         res = json.loads(resp.read().decode("utf-8"))
-        return res["message"]["content"]
+        answer = strip_think(res["message"]["content"])
+        if not answer:
+            raise RuntimeError(
+                f"{active_model} returned no answer (used its {NUM_PREDICT}-token budget while reasoning?). "
+                "Raise NUM_PREDICT or NUM_CTX."
+            )
+        return answer
 
 
 # --- Helpers ---
@@ -191,17 +292,18 @@ def run_nexus():
 
             print(f"[NEXUS] Dispatched {task_id} to Architect (port {PORTS['architect']})...")
             try:
-                # Fire and let pipeline run asynchronously across the nodes
-                threading.Thread(
-                    target=lambda: post_json(PORTS["architect"], {"task_id": task_id, "prompt": prompt}),
-                    daemon=True,
-                ).start()
+                # Architect acks immediately and keeps working in the background
+                post_json(PORTS["architect"], {"task_id": task_id, "prompt": prompt}, timeout=30)
             except Exception as e:
                 print(f"[NEXUS] Error connecting to Architect: {e}")
                 continue
 
             print("[NEXUS] Pipeline running across nodes. Waiting for Sentry completion...")
-            completed_events[task_id].wait()
+            if not completed_events[task_id].wait(timeout=TASK_TIMEOUT):
+                results[task_id] = {
+                    "status": "TIMEOUT",
+                    "report": f"No verdict from the pipeline after {TASK_TIMEOUT}s. Check the node terminals.",
+                }
 
             res = results.get(task_id, {})
             status = res.get("status", "UNKNOWN")
@@ -226,9 +328,7 @@ def run_architect():
     print(f"  [ADAS ARCHITECT] Active on port {PORTS['architect']} (Model: {model})")
     print("=" * 60)
 
-    def handle_task(data):
-        task_id = data["task_id"]
-        user_prompt = data["prompt"]
+    def design(task_id, user_prompt):
         print(f"\n[ARCHITECT] Processing task {task_id}...")
         print(f"[ARCHITECT] Input: {user_prompt}")
 
@@ -244,16 +344,12 @@ def run_architect():
         spec = query_ollama(model, system_prompt, f"User Request: {user_prompt}")
         print(f"[ARCHITECT] Specification complete ({len(spec.split())} words). Forwarding to Forge...")
 
-        # Relay to Forge
-        threading.Thread(
-            target=lambda: post_json(
-                PORTS["forge"],
-                {"task_id": task_id, "prompt": user_prompt, "spec": spec, "attempt": 1},
-            ),
-            daemon=True,
-        ).start()
+        forward(task_id, "architect", PORTS["forge"], {"task_id": task_id, "prompt": user_prompt, "spec": spec, "attempt": 1})
 
-        return {"status": "forwarded_to_forge"}
+    def handle_task(data):
+        task_id, user_prompt = data["task_id"], data["prompt"]
+        run_stage(task_id, "architect", lambda: design(task_id, user_prompt))
+        return {"status": "accepted"}
 
     server = NodeServer(PORTS["architect"], handle_task)
     try:
@@ -269,7 +365,37 @@ def run_forge():
     print(f"  [ADAS FORGE] Active on port {PORTS['forge']} (Model: {model})")
     print("=" * 60)
 
-    def handle_build(data):
+    system_prompt = (
+        "You are the Forge node in ADAS. Generate the complete source code for the project. "
+        "You MUST output ONLY a valid JSON object mapping relative file paths to their full file contents. "
+        "Example format:\n"
+        "{\n"
+        '  "main.py": "print(\'hello\')",\n'
+        '  "README.md": "# Project Title"\n'
+        "}\n"
+        "No explanations, no text outside the JSON structure."
+    )
+
+    def generate_files(user_msg, workspace_dir, attempt):
+        """Ask the model for a file map; if the output is unusable, re-ask with the parse error instead of
+        shipping garbage downstream. Raises ValueError once MAX_PARSE_RETRIES is exhausted."""
+        msg = user_msg
+        for n in range(1, MAX_PARSE_RETRIES + 1):
+            raw_output = query_ollama(model, system_prompt, msg)
+            try:
+                return sanitize_files(extract_json(raw_output), workspace_dir)
+            except ValueError as e:
+                raw_path = workspace_dir / f".raw_attempt{attempt}_{n}.txt"
+                raw_path.write_text(raw_output, encoding="utf-8")
+                print(f"[FORGE] Unusable model output ({n}/{MAX_PARSE_RETRIES}): {e}. Raw saved to {raw_path.name}")
+                msg = (
+                    f"{user_msg}\n\nYour previous reply was rejected: {e}\n"
+                    "Reply again with ONLY a JSON object mapping relative file paths (no '..', no leading '/') "
+                    "to full file contents as strings."
+                )
+        raise ValueError(f"model never produced a valid file map after {MAX_PARSE_RETRIES} tries; see .raw_attempt*.txt")
+
+    def build(data):
         task_id = data["task_id"]
         prompt = data["prompt"]
         spec = data["spec"]
@@ -277,20 +403,10 @@ def run_forge():
         feedback = data.get("feedback", "")
         prev_files = data.get("previous_files", {})
 
-        workspace_dir = WORKSPACE_BASE / task_id
+        workspace_dir = workspace_for(task_id)
         workspace_dir.mkdir(parents=True, exist_ok=True)
 
         print(f"\n[FORGE] Build order for {task_id} (Attempt {attempt})...")
-        system_prompt = (
-            "You are the Forge node in ADAS. Generate the complete source code for the project. "
-            "You MUST output ONLY a valid JSON object mapping relative file paths to their full file contents. "
-            "Example format:\n"
-            "{\n"
-            '  "main.py": "print(\'hello\')",\n'
-            '  "README.md": "# Project Title"\n'
-            "}\n"
-            "No explanations, no text outside the JSON structure."
-        )
 
         if attempt == 1:
             user_msg = f"Specification:\n{spec}\n\nGenerate all project files."
@@ -303,37 +419,32 @@ def run_forge():
                 "Fix all issues and provide the updated complete file set in JSON format."
             )
 
-        raw_output = query_ollama(model, system_prompt, user_msg)
-
-        try:
-            files = extract_json(raw_output)
-        except Exception as e:
-            print(f"[FORGE] Parse error: {e}. Writing raw output as fallback.")
-            files = {"output.txt": raw_output}
+        files = generate_files(user_msg, workspace_dir, attempt)
 
         for rel_path, content in files.items():
-            target_path = workspace_dir / rel_path
+            target_path = safe_join(workspace_dir, rel_path)
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_text(content, encoding="utf-8")
             print(f"  [FORGE] Wrote {rel_path} ({len(content)} bytes)")
 
         print(f"[FORGE] Forwarding build to Sentry (port {PORTS['sentry']})...")
-        threading.Thread(
-            target=lambda: post_json(
-                PORTS["sentry"],
-                {
-                    "task_id": task_id,
-                    "prompt": prompt,
-                    "spec": spec,
-                    "attempt": attempt,
-                    "workspace_dir": str(workspace_dir),
-                    "files": files,
-                },
-            ),
-            daemon=True,
-        ).start()
+        forward(
+            task_id, "forge", PORTS["sentry"],
+            {
+                "task_id": task_id,
+                "prompt": prompt,
+                "spec": spec,
+                "attempt": attempt,
+                "workspace_dir": str(workspace_dir),
+                "files": files,
+            },
+        )
 
-        return {"status": "forwarded_to_sentry"}
+    def handle_build(data):
+        task_id = data["task_id"]
+        workspace_for(task_id)  # reject a malicious task_id synchronously, with a 500 to the caller
+        run_stage(task_id, "forge", lambda: build(data), data.get("attempt", 1))
+        return {"status": "accepted"}
 
     server = NodeServer(PORTS["forge"], handle_build)
     try:
@@ -349,12 +460,12 @@ def run_sentry():
     print(f"  [ADAS SENTRY] Active on port {PORTS['sentry']} (Model: {model})")
     print("=" * 60)
 
-    def handle_inspection(data):
+    def inspect(data):
         task_id = data["task_id"]
         prompt = data["prompt"]
         spec = data["spec"]
         attempt = data.get("attempt", 1)
-        workspace_dir = Path(data["workspace_dir"])
+        workspace_dir = workspace_for(task_id)  # derived locally; never trust a path sent over the wire
         files = data.get("files", {})
 
         print(f"\n[SENTRY] Inspecting build {task_id} (Attempt {attempt})...")
@@ -363,7 +474,7 @@ def run_sentry():
         # ponytail: direct py_compile and unittest run, no heavy test harness needed
         deterministic_errors = []
         for rel_path in files.keys():
-            full_path = workspace_dir / rel_path
+            full_path = safe_join(workspace_dir, rel_path)
             if full_path.suffix == ".py" and full_path.exists():
                 try:
                     py_compile.compile(str(full_path), doraise=True)
@@ -376,13 +487,18 @@ def run_sentry():
         # Execute tests if any test_*.py exists
         for test_file in workspace_dir.glob("**/test_*.py"):
             print(f"  [SENTRY] Running test suite {test_file.name}...")
-            res = subprocess.run(
-                [sys.executable, "-m", "unittest", test_file.name],
-                cwd=test_file.parent,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-m", "unittest", test_file.name],
+                    cwd=test_file.parent,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+            except subprocess.TimeoutExpired:
+                deterministic_errors.append(f"Test timeout in {test_file.name}: exceeded 15s (infinite loop or blocking input?)")
+                print(f"  [SENTRY] Test {test_file.name}: TIMEOUT")
+                continue
             if res.returncode != 0:
                 err = f"Test failure in {test_file.name}:\n{res.stderr or res.stdout}"
                 deterministic_errors.append(err)
@@ -407,7 +523,7 @@ def run_sentry():
         )
 
         qa_review = query_ollama(model, system_prompt, user_msg)
-        is_model_approved = "VERDICT: APPROVED" in qa_review.upper()
+        is_model_approved = parse_verdict(qa_review)
         passed = (len(deterministic_errors) == 0) and is_model_approved
 
         if not passed and attempt < MAX_RETRIES:
@@ -417,39 +533,37 @@ def run_sentry():
             feedback += f"QA Review Feedback:\n{qa_review}"
 
             print(f"[SENTRY] Verdict: REJECTED (Attempt {attempt}/{MAX_RETRIES}). Routing back to Forge...")
-            threading.Thread(
-                target=lambda: post_json(
-                    PORTS["forge"],
-                    {
-                        "task_id": task_id,
-                        "prompt": prompt,
-                        "spec": spec,
-                        "attempt": attempt + 1,
-                        "feedback": feedback,
-                        "previous_files": files,
-                    },
-                ),
-                daemon=True,
-            ).start()
+            forward(
+                task_id, "sentry", PORTS["forge"],
+                {
+                    "task_id": task_id,
+                    "prompt": prompt,
+                    "spec": spec,
+                    "attempt": attempt + 1,
+                    "feedback": feedback,
+                    "previous_files": files,
+                },
+            )
         else:
             final_status = "APPROVED" if passed else "FAILED_MAX_RETRIES"
             print(f"[SENTRY] Final Verdict: {final_status}! Notifying Nexus...")
-            threading.Thread(
-                target=lambda: post_json(
-                    PORTS["nexus"],
-                    {
-                        "action": "complete",
-                        "task_id": task_id,
-                        "status": final_status,
-                        "workspace_dir": str(workspace_dir),
-                        "attempt": attempt,
-                        "report": qa_review,
-                    },
-                ),
-                daemon=True,
-            ).start()
+            forward(
+                task_id, "sentry", PORTS["nexus"],
+                {
+                    "action": "complete",
+                    "task_id": task_id,
+                    "status": final_status,
+                    "workspace_dir": str(workspace_dir),
+                    "attempt": attempt,
+                    "report": qa_review,
+                },
+            )
 
-        return {"status": "inspected"}
+    def handle_inspection(data):
+        task_id = data["task_id"]
+        workspace_for(task_id)
+        run_stage(task_id, "sentry", lambda: inspect(data), data.get("attempt", 1))
+        return {"status": "accepted"}
 
     server = NodeServer(PORTS["sentry"], handle_inspection)
     try:
