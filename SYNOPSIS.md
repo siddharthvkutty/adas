@@ -17,7 +17,7 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 |------|------|------|---------------|
 | **Nexus** | 8001 | Interactive CLI; dispatches tasks and prints the final report | none |
 | **Architect** | 8002 | Expands the goal into a technical specification | `qwen2.5:7b` |
-| **Forge** | 8003 | Generates the files as a JSON map and writes them to the workspace | `qwen2.5-coder:14b` |
+| **Forge** | 8003 | Generates the files as `=== FILE: path ===` blocks and writes them to the workspace | `qwen2.5-coder:14b` |
 | **Sentry** | 8004 | Compiles and tests the code, then reviews it against the spec | `deepseek-r1:8b` |
 
 ### Pipeline
@@ -28,8 +28,8 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 ```
 1. **Nexus** sends the goal to Architect and waits for a verdict.
 2. **Architect** returns a specification (architecture, file list, interfaces, acceptance criteria and tests).
-3. **Forge** asks its model for `{relative path: file contents}` as JSON, validates it and writes the files to `workspace/<task_id>/`.
-4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py`, then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
+3. **Forge** asks its model for `=== FILE: path ===` blocks (raw contents, no JSON escaping), validates them, clears the previous attempt's files and writes the new set to `workspace/<task_id>/`.
+4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py` (a Python project with no tests fails automatically), then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
 5. On rejection, Sentry returns the errors and critique to Forge, which regenerates the full file set. After `MAX_RETRIES` attempts, the task ends as `FAILED_MAX_RETRIES`.
 
 ## Design decisions
@@ -40,9 +40,11 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 
 ## Reliability and safety
 - **Failure reporting:** a crash in any stage is caught, printed with its traceback and reported to Nexus as `ERROR_<STAGE>`. Nexus also stops waiting after `TASK_TIMEOUT`.
-- **Malformed model output:** if Forge's reply is not a valid `{path: string}` JSON map, Forge re-asks the model with the specific error (up to `MAX_PARSE_RETRIES`) instead of passing junk downstream. The raw replies are kept as `.raw_attempt*.txt` for inspection.
+- **Malformed model output:** if Forge's reply has no valid file blocks, Forge re-asks the model with the specific error (up to `MAX_PARSE_RETRIES`) instead of passing junk downstream. The raw replies are kept as `.raw_attempt*.txt` for inspection.
 - **Path safety:** every model-supplied path is resolved against the workspace and rejected if it is absolute, empty or escapes via `..`. Task IDs are validated the same way, and Sentry derives the workspace path itself rather than trusting one from the network.
 - **Context control:** requests set `num_ctx` and `num_predict` so reasoning models cannot overflow Ollama's default 4096-token window and lose the prompt.
+- **Silent Ollama failures:** a prompt that fills `NUM_CTX` (Ollama truncates it) or a reply cut off at `NUM_PREDICT` raises an error naming the setting to raise, instead of continuing on partial input.
+- **Test isolation:** tests run with a scrubbed environment (no API keys or `PYTHON*` variables), no stdin and `HOME` inside the workspace. This is not a sandbox: filesystem and network are still open.
 - **Reasoning output:** `<think>…</think>` blocks are stripped from replies, and Sentry's verdict parser tolerates markdown around the label (for example `**VERDICT:** APPROVED`).
 
 ## Configuration
@@ -82,15 +84,18 @@ workspace/           generated projects (git-ignored)
 ```
 
 ## Testing
-`python3 test_adas.py` needs no Ollama. It covers JSON extraction, think-tag stripping, verdict parsing, the HTTP layer and path safety. It also runs real Architect, Forge and Sentry nodes against a fake LLM for three cases:
+`python3 test_adas.py` needs no Ollama. It covers file-block parsing, think-tag stripping, verdict parsing, the HTTP layer and path safety. It also runs real Architect, Forge and Sentry nodes against a fake LLM for these cases:
 - reject, then retry, then approve;
+- stale files from an earlier attempt being removed;
+- missing tests failing the build, and tests running without the parent environment;
 - unparseable output that is retried and never written to disk;
 - stage crashes that are reported to Nexus.
 
 ## Limitations and possible next steps
+- **Same author for code and tests:** Forge writes both, so passing tests are weaker evidence than independent ones.
 - **Python only:** Sentry can only compile and run Python tests. Other languages get the LLM review alone.
 - **Small-model quality:** local 7B to 14B models do best on small, well-specified projects. Multi-file projects with tight interface agreement may fail after the retry limit.
 - **One task at a time:** Nexus blocks on each task, and nothing is persisted if a node restarts mid-run.
-- **Whole-project regeneration:** each retry regenerates every file, and files from earlier attempts that are no longer produced are not deleted.
+- **Whole-project regeneration:** each retry regenerates every file (earlier attempts' files are cleared first).
 - **Local only:** nodes bind to `127.0.0.1`. Running them on separate machines would need configurable hosts and a shared workspace.
 - **Possible additions:** per-file patching on retries, pluggable test runners for other languages, and a concurrent task queue.

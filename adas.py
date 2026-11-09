@@ -13,6 +13,7 @@ import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -146,7 +147,7 @@ def workspace_for(task_id):
 def sanitize_files(files, workspace_dir):
     """Validate a model-produced file map: {relative path: text}. Returns it with normalised paths."""
     if not isinstance(files, dict) or not files:
-        raise ValueError("expected a non-empty JSON object mapping file paths to file contents")
+        raise ValueError("expected a non-empty mapping of file paths to file contents")
     clean = {}
     for rel, content in files.items():
         target = safe_join(workspace_dir, rel)
@@ -190,6 +191,16 @@ def parse_verdict(review):
     return bool(m) and m.group(1).upper() == "APPROVED"
 
 
+def check_response(res):
+    """Ollama fails silently when the prompt overflows num_ctx (it truncates) or the reply hits num_predict; make both loud."""
+    used = res.get("prompt_eval_count", 0)
+    # ponytail: 64-token slack is a guess at Ollama's truncation margin; tune if it false-alarms
+    if used >= NUM_CTX - 64:
+        raise RuntimeError(f"prompt used {used} of the {NUM_CTX}-token context, so Ollama likely truncated it. Raise NUM_CTX.")
+    if res.get("done_reason") == "length":
+        raise RuntimeError(f"reply was cut off at the {NUM_PREDICT}-token cap. Raise NUM_PREDICT.")
+
+
 def query_ollama(model, system_prompt, user_prompt):
     active_model = resolve_model(model)
     payload = {
@@ -210,6 +221,7 @@ def query_ollama(model, system_prompt, user_prompt):
     )
     with urllib.request.urlopen(req, timeout=600) as resp:
         res = json.loads(resp.read().decode("utf-8"))
+        check_response(res)
         answer = strip_think(res["message"]["content"])
         if not answer:
             raise RuntimeError(
@@ -220,31 +232,28 @@ def query_ollama(model, system_prompt, user_prompt):
 
 
 # --- Helpers ---
-def extract_json(raw_text):
-    # ponytail: regex/slice parser instead of heavy json-repair dependency
-    text = raw_text.strip()
-    if "```json" in text:
-        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
-    elif "```" in text:
-        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+FILE_MARKER = re.compile(r"^=== FILE: (.+?) ===[ \t]*$", re.MULTILINE)
 
-    s = text.find("{")
-    e = text.rfind("}")
-    if s != -1 and e != -1:
-        text = text[s : e + 1]
 
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        # Fallback: simple key-value file extractor if model emitted markdown sections
-        files = {}
-        pattern = r"(?:###|####|\*\*)\s*([a-zA-Z0-9_\-\.\/]+)\s*\n```[a-zA-Z]*\n(.*?)```"
-        matches = re.findall(pattern, raw_text, re.DOTALL)
-        for path, code in matches:
-            files[path.strip()] = code.strip()
-        if files:
-            return files
-        raise ValueError(f"Could not parse valid JSON file map from model output:\n{raw_text[:300]}...")
+def parse_files(raw_text):
+    """Parse '=== FILE: path ===' blocks into {path: contents}. Raw code needs no JSON escaping, which small models get wrong."""
+    lines = raw_text.strip().splitlines()
+    if lines and lines[0].startswith("```") and lines[-1].strip() == "```":  # whole reply wrapped in one fence
+        lines = lines[1:-1]
+    parts = FILE_MARKER.split("\n".join(lines))  # [preamble, path, body, path, body, ...]
+    files = {}
+    for path, body in zip(parts[1::2], parts[2::2]):
+        body = body.strip("\n").splitlines()
+        if len(body) >= 2 and body[0].startswith("```") and body[-1].strip() == "```":  # fence around one file
+            body = body[1:-1]
+        files[path.strip()] = "\n".join(body) + "\n"
+    if not files:
+        raise ValueError(f"no '=== FILE: <path> ===' blocks found in model output:\n{raw_text[:300]}...")
+    return files
+
+
+def render_files(files):
+    return "\n".join(f"=== FILE: {p} ===\n{c.rstrip(chr(10))}" for p, c in files.items())
 
 
 # --- Node Implementations ---
@@ -366,14 +375,14 @@ def run_forge():
     print("=" * 60)
 
     system_prompt = (
-        "You are the Forge node in ADAS. Generate the complete source code for the project. "
-        "You MUST output ONLY a valid JSON object mapping relative file paths to their full file contents. "
-        "Example format:\n"
-        "{\n"
-        '  "main.py": "print(\'hello\')",\n'
-        '  "README.md": "# Project Title"\n'
-        "}\n"
-        "No explanations, no text outside the JSON structure."
+        "You are the Forge node in ADAS. Generate the complete source code for the project, including unittest tests "
+        "in files named test_*.py. Output ONLY file blocks. Each block is a line '=== FILE: relative/path ===' "
+        "followed by that file's full raw contents: no JSON, no escaping, no markdown fences, no commentary.\n"
+        "Example:\n"
+        "=== FILE: main.py ===\n"
+        "print('hello')\n"
+        "=== FILE: README.md ===\n"
+        "# Project Title"
     )
 
     def generate_files(user_msg, workspace_dir, attempt):
@@ -383,15 +392,15 @@ def run_forge():
         for n in range(1, MAX_PARSE_RETRIES + 1):
             raw_output = query_ollama(model, system_prompt, msg)
             try:
-                return sanitize_files(extract_json(raw_output), workspace_dir)
+                return sanitize_files(parse_files(raw_output), workspace_dir)
             except ValueError as e:
                 raw_path = workspace_dir / f".raw_attempt{attempt}_{n}.txt"
                 raw_path.write_text(raw_output, encoding="utf-8")
                 print(f"[FORGE] Unusable model output ({n}/{MAX_PARSE_RETRIES}): {e}. Raw saved to {raw_path.name}")
                 msg = (
                     f"{user_msg}\n\nYour previous reply was rejected: {e}\n"
-                    "Reply again with ONLY a JSON object mapping relative file paths (no '..', no leading '/') "
-                    "to full file contents as strings."
+                    "Reply again with ONLY '=== FILE: <path> ===' blocks (relative paths, no '..', no leading '/') "
+                    "each followed by the file's full raw contents."
                 )
         raise ValueError(f"model never produced a valid file map after {MAX_PARSE_RETRIES} tries; see .raw_attempt*.txt")
 
@@ -414,12 +423,17 @@ def run_forge():
             print(f"[FORGE] Applying Sentry feedback (Attempt {attempt}):\n{feedback}")
             user_msg = (
                 f"Specification:\n{spec}\n\n"
-                f"Previous Files:\n{json.dumps(prev_files, indent=2)}\n\n"
+                f"Previous Files:\n{render_files(prev_files)}\n\n"
                 f"Sentry QA Failure Feedback & Errors:\n{feedback}\n\n"
-                "Fix all issues and provide the updated complete file set in JSON format."
+                "Fix all issues and provide the updated complete file set in the same === FILE: path === format."
             )
 
         files = generate_files(user_msg, workspace_dir, attempt)
+
+        # each attempt is a full file set: drop leftovers (stale tests, __pycache__) so Sentry only judges this attempt
+        for old in workspace_dir.iterdir():
+            if not old.name.startswith(".raw_attempt"):
+                shutil.rmtree(old) if old.is_dir() else old.unlink()
 
         for rel_path, content in files.items():
             target_path = safe_join(workspace_dir, rel_path)
@@ -484,19 +498,28 @@ def run_sentry():
                     deterministic_errors.append(err)
                     print(f"  [SENTRY] Syntax check {rel_path}: FAIL ({pe.msg})")
 
-        # Execute tests if any test_*.py exists
-        for test_file in workspace_dir.glob("**/test_*.py"):
+        # Tests are mandatory for Python projects: Forge's own tests are the only runnable evidence the code works
+        test_files = sorted(workspace_dir.glob("**/test_*.py"))
+        if not test_files and any(p.endswith(".py") for p in files):
+            deterministic_errors.append("No tests found: add unittest files named test_*.py that exercise the code.")
+            print("  [SENTRY] No test_*.py found: FAIL")
+
+        for test_file in test_files:
             print(f"  [SENTRY] Running test suite {test_file.name}...")
             try:
+                # ponytail: scrubbed env (no API keys / PYTHON* vars), no stdin, HOME inside the workspace. NOT a sandbox:
+                # filesystem and network are still open. Wrap in bubblewrap/docker if prompts are untrusted.
                 res = subprocess.run(
-                    [sys.executable, "-m", "unittest", test_file.name],
+                    [sys.executable, "-E", "-s", "-m", "unittest", test_file.name],
                     cwd=test_file.parent,
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": str(test_file.parent), "LANG": "C.UTF-8"},
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=15,
                 )
             except subprocess.TimeoutExpired:
-                deterministic_errors.append(f"Test timeout in {test_file.name}: exceeded 15s (infinite loop or blocking input?)")
+                deterministic_errors.append(f"Test timeout in {test_file.name}: exceeded 15s (infinite loop?)")
                 print(f"  [SENTRY] Test {test_file.name}: TIMEOUT")
                 continue
             if res.returncode != 0:
@@ -518,7 +541,7 @@ def run_sentry():
         )
         user_msg = (
             f"Architect Specification:\n{spec}\n\n"
-            f"Generated Files:\n{json.dumps(files, indent=2)}\n\n"
+            f"Generated Files:\n{render_files(files)}\n\n"
             f"Automated Check Errors:\n{chr(10).join(deterministic_errors) if deterministic_errors else 'None'}"
         )
 
@@ -526,12 +549,13 @@ def run_sentry():
         is_model_approved = parse_verdict(qa_review)
         passed = (len(deterministic_errors) == 0) and is_model_approved
 
-        if not passed and attempt < MAX_RETRIES:
-            feedback = ""
-            if deterministic_errors:
-                feedback += "Automated Verification Errors:\n" + "\n".join(deterministic_errors) + "\n\n"
-            feedback += f"QA Review Feedback:\n{qa_review}"
+        # one report for both Forge's next attempt and Nexus, so a FAILED status always shows why
+        details = ""
+        if deterministic_errors:
+            details += "Automated Verification Errors:\n" + "\n".join(deterministic_errors) + "\n\n"
+        details += f"QA Review Feedback:\n{qa_review}"
 
+        if not passed and attempt < MAX_RETRIES:
             print(f"[SENTRY] Verdict: REJECTED (Attempt {attempt}/{MAX_RETRIES}). Routing back to Forge...")
             forward(
                 task_id, "sentry", PORTS["forge"],
@@ -540,7 +564,7 @@ def run_sentry():
                     "prompt": prompt,
                     "spec": spec,
                     "attempt": attempt + 1,
-                    "feedback": feedback,
+                    "feedback": details,
                     "previous_files": files,
                 },
             )
@@ -555,7 +579,7 @@ def run_sentry():
                     "status": final_status,
                     "workspace_dir": str(workspace_dir),
                     "attempt": attempt,
-                    "report": qa_review,
+                    "report": details,
                 },
             )
 

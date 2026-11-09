@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run self-check validation of ADAS core utilities and IPC pipeline."""
 
-import json
+import os
 import shutil
 import tempfile
 import threading
@@ -10,19 +10,19 @@ from pathlib import Path
 import adas
 
 
-def test_extract_json():
-    # 1. Standard markdown json block
-    raw1 = '```json\n{"main.py": "print(1)"}\n```'
-    assert adas.extract_json(raw1) == {"main.py": "print(1)"}
-
-    # 2. Raw JSON string
-    raw2 = '{"a.py": "x = 1", "b.py": "y = 2"}'
-    assert adas.extract_json(raw2) == {"a.py": "x = 1", "b.py": "y = 2"}
-
-    # 3. Conversational preamble around JSON
-    raw3 = 'Here are your files:\n```\n{"app.py": "import os"}\n```\nEnjoy!'
-    assert adas.extract_json(raw3) == {"app.py": "import os"}
-    print("[PASS] test_extract_json")
+def test_parse_files():
+    raw = "Sure!\n=== FILE: a.py ===\nx = {'k': \"v\\n\"}\nprint(x)\n=== FILE: sub/b.md ===\n```md\n# T\n```\n"
+    got = adas.parse_files(raw)
+    assert got == {"a.py": "x = {'k': \"v\\n\"}\nprint(x)\n", "sub/b.md": "# T\n"}, got
+    assert adas.parse_files("```\n=== FILE: a.py ===\nx = 1\n```") == {"a.py": "x = 1\n"}
+    assert adas.parse_files(adas.render_files(got)) == got
+    for bad in ["", "just prose", '{"a.py": "x"}']:
+        try:
+            adas.parse_files(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad!r} should have been rejected")
+    print("[PASS] test_parse_files")
 
 
 def test_strip_think():
@@ -115,6 +115,14 @@ def test_path_safety():
         shutil.rmtree(base)
 
 
+def blocks(files):
+    return adas.render_files(files)
+
+
+def good_tests(mod="main", fn="f"):
+    return f"import unittest\nfrom {mod} import {fn}\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertEqual({fn}(), 1)\n"
+
+
 def _run_pipeline(llm_script, label):
     """Start real architect/forge/sentry nodes plus a stub Nexus; the LLM is replaced by llm_script(model, user)."""
     import time
@@ -169,7 +177,7 @@ def test_pipeline_reject_then_retry_then_approve():
         if model == adas.MODELS["forge"]:
             calls["forge"] += 1
             code = "def f(:\n" if calls["forge"] == 1 else "def f(): return 1\n"
-            return json.dumps({"main.py": code})
+            return blocks({"main.py": code, "test_main.py": good_tests()})
         calls["sentry"] += 1
         return "VERDICT: REJECTED" if calls["sentry"] == 1 else "VERDICT: APPROVED\nSCORE: 9"
 
@@ -193,8 +201,8 @@ def test_pipeline_unparseable_output_is_retried_not_written_raw():
             if len(forge_calls) == 1:
                 return "sorry, here is some prose with no files"
             if len(forge_calls) == 2:
-                return json.dumps({"../escape.py": "boom"})
-            return json.dumps({"ok.py": "x = 1\n"})
+                return blocks({"../escape.py": "boom"})
+            return blocks({"ok.py": "def f(): return 1\n", "test_ok.py": good_tests("ok")})
         return "VERDICT: APPROVED"
 
     res, base = _run_pipeline(llm, "parse")
@@ -224,7 +232,7 @@ def test_pipeline_gives_up_cleanly_and_reports_crashes():
         if model == adas.MODELS["architect"]:
             return "spec"
         if model == adas.MODELS["forge"]:
-            return json.dumps({"a.py": "x = 1\n"})
+            return blocks({"a.py": "x = 1\n"})
         raise TimeoutError("ollama timed out")
 
     res, base = _run_pipeline(sentry_crashes, "crash")
@@ -235,9 +243,74 @@ def test_pipeline_gives_up_cleanly_and_reports_crashes():
         shutil.rmtree(base)
 
 
+def test_pipeline_stale_files_from_old_attempt_are_removed():
+    forge_calls = []
+
+    def llm(model, user):
+        if model == adas.MODELS["architect"]:
+            return "spec"
+        if model == adas.MODELS["forge"]:
+            forge_calls.append(1)
+            files = {"main.py": "def f(): return 1\n", "test_main.py": good_tests()}
+            if len(forge_calls) == 1:
+                files["test_old.py"] = "import unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n        self.fail('stale')\n"
+            return blocks(files)
+        return "VERDICT: APPROVED"
+
+    res, base = _run_pipeline(llm, "stale")
+    try:
+        assert res["status"] == "APPROVED" and res["attempt"] == 2, res
+        assert not (base / "t1" / "test_old.py").exists()
+        print("[PASS] test_pipeline_stale_files_from_old_attempt_are_removed")
+    finally:
+        shutil.rmtree(base)
+
+
+def test_pipeline_requires_tests_and_isolates_env():
+    def no_tests(model, user):
+        if model == adas.MODELS["architect"]:
+            return "spec"
+        return blocks({"main.py": "def f(): return 1\n"}) if model == adas.MODELS["forge"] else "VERDICT: APPROVED"
+
+    res, base = _run_pipeline(no_tests, "notests")
+    try:
+        assert res["status"] == "FAILED_MAX_RETRIES" and "No tests found" in res["report"], res
+    finally:
+        shutil.rmtree(base)
+
+    os.environ["ADAS_SECRET"] = "hunter2"
+
+    def env_check(model, user):
+        if model == adas.MODELS["architect"]:
+            return "spec"
+        test = "import os, unittest\nclass T(unittest.TestCase):\n    def test_env(self):\n        self.assertNotIn('ADAS_SECRET', os.environ)\n"
+        return blocks({"main.py": "x = 1\n", "test_env.py": test}) if model == adas.MODELS["forge"] else "VERDICT: APPROVED"
+
+    res, base = _run_pipeline(env_check, "env")
+    try:
+        assert res["status"] == "APPROVED", res
+        print("[PASS] test_pipeline_requires_tests_and_isolates_env")
+    finally:
+        os.environ.pop("ADAS_SECRET")
+        shutil.rmtree(base)
+
+
+def test_check_response():
+    adas.check_response({"prompt_eval_count": 500, "done_reason": "stop"})
+    adas.check_response({})  # fields absent: no opinion
+    for bad, word in [({"prompt_eval_count": adas.NUM_CTX}, "NUM_CTX"), ({"done_reason": "length"}, "NUM_PREDICT")]:
+        try:
+            adas.check_response(bad)
+        except RuntimeError as e:
+            assert word in str(e)
+            continue
+        raise AssertionError(f"{bad} should have raised")
+    print("[PASS] test_check_response")
+
+
 def main():
     print("Running ADAS self-check suite...")
-    test_extract_json()
+    test_parse_files()
     test_strip_think()
     test_parse_verdict()
     test_resolve_model()
@@ -247,6 +320,9 @@ def main():
     test_pipeline_reject_then_retry_then_approve()
     test_pipeline_unparseable_output_is_retried_not_written_raw()
     test_pipeline_gives_up_cleanly_and_reports_crashes()
+    test_pipeline_stale_files_from_old_attempt_are_removed()
+    test_pipeline_requires_tests_and_isolates_env()
+    test_check_response()
     print("All ADAS checks passed!")
 
 
