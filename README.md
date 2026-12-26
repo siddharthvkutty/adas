@@ -72,8 +72,8 @@ The Review tab shows every attempt: each check, the test output, and Sentry's ve
 
 Sentry approves a build only if all of these hold:
 - every Python file compiles;
-- the project has at least one `test_*.py`, and every test file passes under `unittest` (15 s limit each);
-- the review model answers `VERDICT: APPROVED`.
+- the project has at least one `test_*.py`, and every test file runs at least one test and passes under `unittest` (15 s limit each);
+- the review model, shown your original request and the spec, answers `VERDICT: APPROVED`. An unclear or contradictory verdict counts as a rejection.
 
 Tests can sit anywhere in the project: imports resolve from the test's folder and each parent up to the task folder (so `from src.x import y` works for `app/src/test_x.py`). If any automated check fails, the review model is skipped and Forge gets the check errors directly, which saves minutes per attempt.
 

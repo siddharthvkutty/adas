@@ -264,9 +264,10 @@ def strip_think(text):
 
 
 def parse_verdict(review):
-    # tolerate markdown the model adds around the label, e.g. "**VERDICT:** APPROVED"
-    m = re.search(r"VERDICT\W*(APPROVED|REJECTED)", review, re.IGNORECASE)
-    return bool(m) and m.group(1).upper() == "APPROVED"
+    # tolerate markdown the model adds around the label, e.g. "**VERDICT:** APPROVED". An echoed template
+    # ("APPROVED or REJECTED") is not a verdict, and conflicting verdicts are a rejection.
+    found = re.findall(r"VERDICT\W*(APPROVED|REJECTED)\b(?!\W*(?:or\b)?\W*REJECTED)", review, re.IGNORECASE)
+    return bool(found) and all(v.upper() == "APPROVED" for v in found)
 
 
 def check_response(res):
@@ -280,6 +281,16 @@ def check_response(res):
 
 
 PROGRESS_EVERY = 1.0  # seconds between live-output updates to the dashboard
+
+
+def live_tail(thinking, text):
+    """The end of the partial reply for the live panel. Older Ollama versions put reasoning in the text inside <think>
+    tags, newer ones send it separately; show both the same way, keeping the open tag that tells the page it is thinking."""
+    shown = (f"<think>\n{thinking}" + (f"\n</think>\n{text}" if text else "")) if thinking else text
+    tail = shown[-3900:]
+    if shown.rfind("<think>") > shown.rfind("</think>") and "<think>" not in tail:
+        tail = "<think>\n" + tail
+    return tail
 
 
 def query_ollama(model, system_prompt, user_prompt, task_id=None, stage=None):
@@ -302,19 +313,21 @@ def query_ollama(model, system_prompt, user_prompt, task_id=None, stage=None):
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
     )
-    parts, final, tokens, last = [], {}, 0, 0.0
+    parts, thoughts, final, tokens, last = [], [], {}, 0, 0.0
     with urllib.request.urlopen(req, timeout=600) as resp:  # timeout is per read, so a long generation is fine
         for line in resp:
             chunk = json.loads(line)
             if "error" in chunk:
                 raise RuntimeError(f"Ollama: {chunk['error']}")
-            parts.append(chunk.get("message", {}).get("content", ""))
+            msg = chunk.get("message", {})
+            parts.append(msg.get("content") or "")
+            thoughts.append(msg.get("thinking") or "")  # shown live, never part of the answer
             tokens += 1  # Ollama streams roughly one token per chunk
             if chunk.get("done"):
                 final = chunk
             if task_id and time.time() - last >= PROGRESS_EVERY:
                 last = time.time()
-                if progress(task_id, stage, "".join(parts)[-4000:], tokens):
+                if progress(task_id, stage, live_tail("".join(thoughts), "".join(parts)), tokens):
                     raise Cancelled()  # leaving the with-block closes the connection, so Ollama stops
     text = "".join(parts)
     check_response(final)
@@ -698,7 +711,8 @@ def run_forge():
     print("=" * 60)
 
     system_prompt = (
-        "You are the Forge node in ADAS. Implement the specification exactly: the files it lists, in a flat layout, "
+        "You are the Forge node in ADAS. Implement the specification exactly, and meet anything in the original request "
+        "that it misses: the files it lists, in a flat layout, "
         "using only the Python standard library, plus unittest tests in files named test_*.py. Output ONLY file blocks. Each block is a line '=== FILE: relative/path ===' "
         "followed by that file's full raw contents: no JSON, no escaping, no markdown fences, no commentary.\n"
         "Example:\n"
@@ -743,12 +757,13 @@ def run_forge():
         emit(task_id, "forge", "start", attempt=attempt, **model_info(model))
 
         if attempt == 1:
-            user_msg = f"Specification:\n{spec}\n\nGenerate all project files."
+            user_msg = f"Original request:\n{prompt}\n\nSpecification:\n{spec}\n\nGenerate all project files."
             prev_files = {}
         else:
             prev_files = sanitize_files(prev_files, workspace_dir) if prev_files else {}
             print(f"[FORGE] Applying Sentry feedback (Attempt {attempt}):\n{feedback}")
             user_msg = (
+                f"Original request:\n{prompt}\n\n"
                 f"Specification:\n{spec}\n\n"
                 f"Previous Files:\n{render_files(prev_files)}\n\n"
                 f"Sentry QA Failure Feedback & Errors:\n{feedback}\n\n"
@@ -855,7 +870,8 @@ def run_sentry():
                     env={"PATH": os.environ.get("PATH", ""), "HOME": str(test_file.parent), "LANG": "C.UTF-8"},
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",  # tests may print any bytes; that must not crash Sentry
                     timeout=15,
                 )
             except subprocess.TimeoutExpired:
@@ -863,19 +879,24 @@ def run_sentry():
                 checks.append({"name": name, "ok": False, "detail": "Timed out after 15s."})
                 print(f"  [SENTRY] Test {test_file.name}: TIMEOUT")
                 continue
-            if res.returncode != 0:
-                err = f"Test failure in {test_file.name}:\n{res.stderr or res.stdout}"
-                deterministic_errors.append(err)
-                checks.append({"name": name, "ok": False, "detail": (res.stderr or res.stdout)[-3000:]})
+            output = (res.stderr or res.stdout)[-3000:]  # the end holds the traceback; more would flood Forge's context
+            passed_tests = res.returncode == 0
+            if passed_tests and not re.search(r"^Ran [1-9]\d* tests? in ", res.stderr, re.MULTILINE):
+                # exit code 0 alone proves nothing: the file may have exited on import, and Python < 3.12 returns 0 for no tests
+                passed_tests = False
+                output = f"No tests ran: the file has no unittest cases or exited early.\n{output}"
+            if not passed_tests:
+                deterministic_errors.append(f"Test failure in {test_file.name}:\n{output}")
+                checks.append({"name": name, "ok": False, "detail": output})
                 print(f"  [SENTRY] Test {test_file.name}: FAIL")
             else:
-                checks.append({"name": name, "ok": True, "detail": (res.stderr or res.stdout)[-3000:]})
+                checks.append({"name": name, "ok": True, "detail": output})
                 print(f"  [SENTRY] Test {test_file.name}: PASS")
 
         # Phase 2: LLM QA Review against Architect Spec
         system_prompt = (
             "You are the Sentry node in ADAS. You evaluate whether the generated code fulfills "
-            "the Architect's specification and is free from defects or omissions.\n"
+            "the user's original request and the Architect's specification, and is free from defects or omissions.\n"
             "Output your decision in the following exact format:\n"
             "VERDICT: APPROVED or REJECTED\n"
             "SCORE: 1-10\n"
@@ -883,6 +904,7 @@ def run_sentry():
             "CORRECTIONS: <Bullet points of required fixes if rejected>"
         )
         user_msg = (
+            f"Original request:\n{prompt}\n\n"
             f"Architect Specification:\n{spec}\n\n"
             f"Generated Files:\n{render_files(files)}\n\n"
             "Automated checks: all compiled and all tests passed."

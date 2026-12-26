@@ -28,8 +28,8 @@ Four processes talk over local HTTP (JSON `POST`) on `127.0.0.1`. All logic live
 ```
 1. **Nexus** queues the goal (from the dashboard or the terminal), sends it to Architect and waits for a verdict.
 2. **Architect** returns a specification (architecture, file list, interfaces, acceptance criteria and tests).
-3. **Forge** asks its model for `=== FILE: path ===` blocks (raw contents, no JSON escaping), validates them, clears the previous attempt's files and writes the new set to `workspace/<task_id>/`.
-4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py` (a Python project with no tests fails automatically), then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
+3. **Forge** gives its model the original request and the specification (Sentry's reviewer sees both too) and asks for `=== FILE: path ===` blocks (raw contents, no JSON escaping), validates them, clears the previous attempt's files and writes the new set to `workspace/<task_id>/`.
+4. **Sentry** runs `py_compile` on each Python file and `unittest` on each `test_*.py` (a Python project with no tests fails automatically, as does a test file that runs none), then asks its model for a verdict (`APPROVED` or `REJECTED`, plus a critique).
 5. On rejection, Sentry returns the errors and critique to Forge, which replies with only the files it changes (`=== DELETE: path ===` removes one). Forge merges that patch into the previous file set. After `MAX_RETRIES` attempts, the task ends as `FAILED_MAX_RETRIES`.
 
 ## Dashboard
@@ -57,7 +57,8 @@ Nexus serves a single static page (`ui/index.html`, vanilla JS, no build step or
 - **Context control:** requests set `num_ctx` and `num_predict` so reasoning models cannot overflow Ollama's default 4096-token window and lose the prompt.
 - **Silent Ollama failures:** a prompt that fills `NUM_CTX` (Ollama truncates it) or a reply cut off at `NUM_PREDICT` raises an error naming the setting to raise, instead of continuing on partial input.
 - **Test isolation:** tests run with a scrubbed environment (no API keys or `PYTHON*` variables), no stdin and `HOME` inside the workspace. This is not a sandbox: filesystem and network are still open.
-- **Reasoning output:** `<think>…</think>` blocks are stripped from replies, and Sentry's verdict parser tolerates markdown around the label (for example `**VERDICT:** APPROVED`).
+- **Reasoning output:** `<think>…</think>` blocks are stripped from replies, and reasoning that newer Ollama versions send in a separate `thinking` field is shown live but never used as the answer. Sentry's verdict parser tolerates markdown around the label (for example `**VERDICT:** APPROVED`); an echoed template or conflicting verdicts count as a rejection.
+- **Test output:** undecodable bytes are replaced, and only the last 3000 characters go to Forge and the dashboard, so noisy tests cannot flood the context window.
 
 ## Configuration
 All settings are environment variables.

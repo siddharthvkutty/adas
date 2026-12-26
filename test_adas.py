@@ -37,9 +37,11 @@ def test_strip_think():
 
 
 def test_parse_verdict():
-    for ok in ["VERDICT: APPROVED\nSCORE: 9", "**VERDICT:** APPROVED", "verdict - approved", "## Verdict: **Approved**"]:
+    for ok in ["VERDICT: APPROVED\nSCORE: 9", "**VERDICT:** APPROVED", "verdict - approved", "## Verdict: **Approved**",
+               "VERDICT: APPROVED or REJECTED\nVERDICT: APPROVED"]:
         assert adas.parse_verdict(ok), ok
-    for bad in ["VERDICT: REJECTED", "**VERDICT:** REJECTED\nCORRECTIONS: not approved", "no verdict here", ""]:
+    for bad in ["VERDICT: REJECTED", "**VERDICT:** REJECTED\nCORRECTIONS: not approved", "no verdict here", "",
+                "VERDICT: APPROVED or REJECTED\nSCORE: 1-10", "VERDICT: APPROVED/REJECTED", "Verdict: approved in part.\nVERDICT: REJECTED"]:
         assert not adas.parse_verdict(bad), bad
     print("[PASS] test_parse_verdict")
 
@@ -337,6 +339,35 @@ def test_pipeline_runs_tests_of_nested_projects():
         shutil.rmtree(base)
 
 
+def test_pipeline_test_output_and_original_request():
+    head = "import os, sys, unittest\n"
+    case = "class T(unittest.TestCase):\n    def test_a(self):\n        "
+    bad_tests = {
+        "exits early": (head + "os._exit(0)\n", "No tests ran"),
+        "noisy binary output": (head + case + "sys.stderr.buffer.write(b'\\xff' * 200000); self.fail('boom')\n", "boom"),
+    }
+    for label, (test, expected) in bad_tests.items():
+        prompts = []
+
+        def llm(model, user):
+            if model == adas.MODELS["architect"]:
+                return "spec"
+            prompts.append((model, user))
+            if model != adas.MODELS["forge"]:
+                return "VERDICT: APPROVED"
+            return blocks({"main.py": "def f(): return 1\n", "test_main.py": test if len(prompts) == 1 else good_tests()})
+
+        res, base = _run_pipeline(llm, label)
+        try:
+            assert res["status"] == "APPROVED" and res["attempt"] == 2, (label, res)
+            assert expected in prompts[1][1] and len(prompts[1][1]) < 6000, (label, len(prompts[1][1]))
+            assert [m for m, _ in prompts] == [adas.MODELS["forge"]] * 2 + [adas.MODELS["sentry"]]
+            assert all("Original request:\ndo it" in u for _, u in prompts), "Forge and Sentry must see the user's own words"
+        finally:
+            shutil.rmtree(base)
+    print("[PASS] test_pipeline_test_output_and_original_request")
+
+
 def test_check_response():
     adas.check_response({"prompt_eval_count": 500, "done_reason": "stop"})
     adas.check_response({})  # fields absent: no opinion
@@ -477,7 +508,8 @@ def test_query_ollama_streams_progress_and_cancels():
             self.end_headers()
             try:
                 for c in chunks:
-                    self.wfile.write(json.dumps({"message": {"content": c}, "done": False}).encode() + b"\n")
+                    msg = {"content": "", c[0]: c[1]} if isinstance(c, tuple) else {"content": c}
+                    self.wfile.write(json.dumps({"message": msg, "done": False}).encode() + b"\n")
                     self.wfile.flush()
                     time.sleep(0.05)
                 self.wfile.write(json.dumps({"message": {"content": ""}, "done": True, "done_reason": "stop", "prompt_eval_count": 10}).encode() + b"\n")
@@ -503,6 +535,17 @@ def test_query_ollama_streams_progress_and_cancels():
     try:
         assert adas.query_ollama("fake:1b", "sys", "user", "t1", "sentry") == "VERDICT: APPROVED"
         assert len(posts) >= 3 and posts[-1]["tail"].endswith("APPROVED") and posts[-1]["action"] == "progress", posts
+
+        assert adas.live_tail("", "code") == "code"
+        assert adas.live_tail("idea", "") == "<think>\nidea"
+        assert adas.live_tail("idea", "answer") == "<think>\nidea\n</think>\nanswer"
+        for long in (adas.live_tail("x" * 9000, ""), adas.live_tail("", "<think>" + "x" * 9000)):
+            assert long.startswith("<think>") and len(long) <= 4000
+
+        posts.clear()
+        chunks[:] = [("thinking", "pondering"), "VERDICT: APPROVED"]  # newer Ollama: reasoning in its own field
+        assert adas.query_ollama("fake:1b", "sys", "user", "t1", "sentry") == "VERDICT: APPROVED"
+        assert any(p["tail"] == "<think>\npondering" for p in posts), posts
 
         chunks[:] = ["x"] * 200  # a long reply that the user cancels after the first progress update
         cancel[0] = True
@@ -646,6 +689,7 @@ def main():
     test_pipeline_stale_files_from_old_attempt_are_removed()
     test_pipeline_requires_tests_and_isolates_env()
     test_pipeline_runs_tests_of_nested_projects()
+    test_pipeline_test_output_and_original_request()
     test_check_response()
     test_resolve_model_matching_and_cache()
     test_query_ollama_streams_progress_and_cancels()
